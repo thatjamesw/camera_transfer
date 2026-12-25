@@ -1,8 +1,139 @@
+import ImageIO
 import Foundation
 
 @main
 struct RegressionChecks {
+    static func checkDetection(_ root: URL) throws {
+        var settings = AppSettings.default
+        let card = root.appendingPathComponent("UNTITLED")
+        let folder = card.appendingPathComponent("DCIM/100MSDCF")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("DSC001.JPG")
+        let output = CGImageDestinationCreateWithURL(file as CFURL, "public.jpeg" as CFString, 1, nil)!
+        let context = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        let metadata = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFModel: "ILCE-1M2"]]
+        CGImageDestinationAddImage(output, context.makeImage()!, metadata as CFDictionary)
+        precondition(CGImageDestinationFinalize(output))
+        let sony = CameraIdentity.read(card, settings: settings)
+        let sonyID = ImportTarget.sonyA1II.rawValue
+        precondition(sony.match(in: settings) == sonyID)
+        precondition(settings.renameDevice(sonyID, to: "Main camera") == nil)
+        precondition(sony.match(in: settings) == sonyID)
+        for (model, target) in [("FC8485", ImportTarget.djiAvata2), ("DJI FC9313", .djiMini5Pro),
+                                ("Osmo Pocket 4 Pro", .djiPocket4Pro)] {
+            precondition(CameraIdentity(volumeID: nil, models: [model]).match(in: settings) == target.rawValue)
+        }
+        let other = root.appendingPathComponent("other")
+        let generic = CameraIdentity(volumeID: "card2", models: ["DJI", "NO NAME"])
+        precondition(generic.match(in: settings) == nil)
+        // The second slot reports a generic disk model and no photos. Both
+        // USB product names must resolve even with a different saved profile.
+        settings.activeDeviceID = ImportTarget.djiMini5Pro.rawValue
+        let usb = CameraIdentity(volumeID: "slot2", models: ["ILCE-1M2"])
+        let slots = [card: sony, other: usb]
+        precondition(CameraIdentity.selection(for: [card, other], identities: slots, settings: settings) == sonyID)
+        let drone = CameraIdentity(volumeID: nil, models: ["DJI Mini 5 Pro"])
+        precondition(CameraIdentity.selection(for: [card, other], identities: [card: sony, other: drone], settings: settings) == nil)
+        let cards = [card: sony, other: generic]
+        func selection() -> String? {
+            CameraIdentity.selection(for: [card, other], identities: cards, settings: settings)
+        }
+        precondition(selection() == nil)
+        settings.cardDevices = ["card2": sonyID]
+        precondition(selection() == sonyID)
+        settings.cardDevices = ["card2": ImportTarget.djiAvata2.rawValue]
+        precondition(selection() == nil)
+        settings.removeDevice(sonyID)
+        precondition(sony.match(in: settings) == nil)
+    }
+
+    static func checkSpaceAndCancellation(root: URL, settings: AppSettings) throws {
+        let fm = FileManager.default
+        var config = settings
+        config.destinationRoot = root.appendingPathComponent("space-output").path
+        config.action = .move
+        let source = root.appendingPathComponent("space-card")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        let first = source.appendingPathComponent("A.JPG")
+        let second = source.appendingPathComponent("B.MP4")
+        let sidecar = source.appendingPathComponent("A.XMP")
+        for url in [first, second, sidecar] { try Data("1234".utf8).write(to: url) }
+        func space(_ bytes: Int64) -> (URL) -> DestinationCapacity {
+            { _ in DestinationCapacity(volume: root, available: bytes, caseSensitive: true) }
+        }
+        var budget = ImportSpaceBudget()
+        budget.reserve(bytes: 8, on: space(8)(root), skipTarget: first)
+        budget.reserve(bytes: 8, on: space(8)(root), skipTarget: first)
+        let external = DestinationCapacity(volume: source, available: 5, caseSensitive: true)
+        budget.reserve(bytes: 5, on: external, skipTarget: nil)
+        precondition(budget.shortfall == nil)
+        budget.reserve(bytes: 1, on: external, skipTarget: nil)
+        precondition(budget.shortfall?.volume == source && budget.shortfall?.required == 6)
+        let low = Importer(settings: config, capacity: space(11))
+        let scans = low.scanSources([source])
+        let blocked = low.runImport(scans: scans)
+        precondition(blocked.preflightError?.contains("Not enough space") == true)
+        precondition(!fm.fileExists(atPath: config.destinationRoot) && fm.fileExists(atPath: first.path))
+        let unknown = Importer(settings: config, capacity: { _ in throw CocoaError(.fileReadUnknown) })
+        precondition(unknown.runImport(scans: scans).preflightError != nil)
+        let target = config.targetRoot.appendingPathComponent("photo/A.JPG")
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("existing".utf8).write(to: target)
+        for policy in [DuplicatePolicy.keepBoth, .overwrite] {
+            config.duplicatePolicy = policy
+            precondition(Importer(settings: config, capacity: space(8)).runImport(scans: scans).preflightError != nil)
+        }
+        let token = Progress(totalUnitCount: 1)
+        let interrupted = Importer(settings: config, cancellation: token, stageCopy: { file, staging in
+            try fm.copyItem(at: file, to: staging)
+            token.cancel()
+        }, capacity: space(12)).runImport(scans: scans)
+        precondition(interrupted.cancelled && interrupted.copied == 0 && interrupted.failed == 0)
+        let preserved = try Data(contentsOf: target)
+        let contents = try fm.contentsOfDirectory(atPath: target.deletingLastPathComponent().path)
+        precondition(preserved == Data("existing".utf8) && contents == ["A.JPG"] && fm.fileExists(atPath: first.path))
+        config.duplicatePolicy = .skip
+        let stop = Progress(totalUnitCount: 1)
+        let partial = Importer(settings: config, cancellation: stop, capacity: space(8)).runImport(scans: scans) {
+            if $0.overallIndex == 2 { stop.cancel() }
+        }
+        precondition(partial.cancelled && partial.skipped == 1 && partial.copied == 1 && partial.failed == 0)
+        precondition(partial.report(action: .move).contains("cancelled"))
+        precondition(fm.fileExists(atPath: first.path) && fm.fileExists(atPath: second.path))
+        precondition(!fm.fileExists(atPath: sidecar.path))
+        precondition(fm.fileExists(atPath: config.targetRoot.appendingPathComponent("photo/A.XMP").path))
+        let retry = Importer(settings: config, capacity: space(4))
+        let done = retry.runImport(scans: retry.scanSources([source]))
+        precondition(!done.cancelled && done.copied == 1 && done.skipped == 1)
+    }
+
     @MainActor static func main() async throws {
+        if CommandLine.arguments.contains("--sony-dual-slot") {
+            // Optional read-only hardware test. Do not run any import on the camera.
+            var settings = AppSettings.default
+            settings.activeDeviceID = ImportTarget.djiMini5Pro.rawValue
+            UserDefaults.standard.setVolatileDomain([
+                "CameraFileSortSwift.Settings": try JSONEncoder().encode(settings)
+            ], forName: UserDefaults.argumentDomain)
+            let state = AppState()
+            for _ in 0..<200 {
+                if state.selectedCards.count == 2 { break }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            let selected = state.selectedCards
+            precondition(selected.count == 2 && state.settings.activeDeviceID == ImportTarget.sonyA1II.rawValue)
+            state.settings.activeDeviceID = ImportTarget.djiMini5Pro.rawValue
+            state.scanMediaCounts()
+            for _ in 0..<600 {
+                if !state.isScanning { break }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            precondition(!state.isScanning && state.alert == nil && selected == state.selectedCards)
+            precondition(state.settings.activeDeviceID == ImportTarget.sonyA1II.rawValue)
+            print("Dual-slot launch and Scan Media passed.", state.detectionMessage, state.lastScanSummary)
+            return
+        }
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -13,11 +144,13 @@ struct RegressionChecks {
             try Data(text.utf8).write(to: url)
             return url
         }
+        try checkDetection(root)
         var settings = AppSettings.default
         settings.destinationRoot = root.appendingPathComponent("kuva/import").path
         settings.ejectAfter = false
         settings.dateSource = .none
         settings.duplicatePolicy = .skip
+        try checkSpaceAndCancellation(root: root, settings: settings)
         let photo = try write("card1/A.JPG", "photo")
         _ = try write("card1/A.XMP", "sidecar")
         _ = try write("card2/B.MP4", "video")
@@ -26,10 +159,12 @@ struct RegressionChecks {
         for target in ImportTarget.allCases {
             settings.selectedTarget = target
             let importer = Importer(settings: settings)
+            let counts = importer.mediaCounts(sources + [sources[0]])
+            precondition(counts.photos == 1 && counts.videos == 1 && counts.errors.isEmpty)
             let scans = importer.scanSources(sources)
             precondition(scans.count == 2, "Both card results must survive")
             precondition(scans.reduce(0) { $0 + $1.photoFiles.count } == 1)
-            precondition(importer.transferFileCount(scans: scans) == 3)
+            precondition(importer.importSummary(scans: scans) == (3, false))
             let result = importer.runImport(scans: scans)
             precondition(result.copied == 3 && result.failed == 0, String(describing: result))
             precondition(fm.fileExists(atPath: settings.targetRoot.appendingPathComponent("photo/A.JPG").path))
@@ -100,7 +235,9 @@ struct RegressionChecks {
         for policy in DuplicatePolicy.allCases {
             daily.duplicatePolicy = policy
             daily.action = .move
-            secondDay = Importer(settings: daily, importDate: dayB)
+            secondDay = Importer(settings: daily, importDate: dayB, capacity: { _ in
+                DestinationCapacity(volume: root, available: 0, caseSensitive: true)
+            })
             let repeated = secondDay.runImport(scans: secondDay.scanSources(dailySource))
             precondition(repeated.skipped == 2 && repeated.copied == 0 && repeated.failed == 0)
             precondition(fm.fileExists(atPath: oldClip.path))
@@ -149,6 +286,7 @@ struct RegressionChecks {
         let missing = auditImporter.scanSources([root.appendingPathComponent("missing-card")])
         precondition(missing.flatMap(\.errors).count == 1)
         precondition(auditImporter.runImport(scans: missing).failed == 1)
+        precondition(!auditImporter.mediaCounts([root.appendingPathComponent("missing-card")]).errors.isEmpty)
 
         // Custom paths cannot escape the device root.
         audit.destinationMode = .custom
@@ -190,6 +328,16 @@ struct RegressionChecks {
         // Separate sources sharing a display name must each finish at 100%.
         _ = try write("one/CARD/ONE.JPG", "one")
         _ = try write("two/CARD/TWO.JPG", "two")
+        var promptCheck = settings
+        promptCheck.destinationRoot = root.appendingPathComponent("prompt-check").path
+        promptCheck.duplicatePolicy = .prompt
+        let checker = Importer(settings: promptCheck)
+        let firstCard = try write("first/FRAME.JPG", "first").deletingLastPathComponent()
+        let secondCard = try write("second/frame.JPG", "second").deletingLastPathComponent()
+        _ = try write("first/frame.XMP", "metadata")
+        _ = try write("second/OTHER.XMP", "unrelated")
+        precondition(checker.importSummary(scans: checker.scanSources([firstCard])) == (2, false))
+        precondition(checker.importSummary(scans: checker.scanSources([firstCard, secondCard])) == (3, true))
         let sameNames = ["one/CARD", "two/CARD"].map { root.appendingPathComponent($0) }
         var progress: [Double] = []
         let scan = auditImporter.scanSources(sameNames)
@@ -332,6 +480,27 @@ struct RegressionChecks {
             "CameraFileSortSwift.Settings": try JSONEncoder().encode(promptSettings),
             "CameraFileSortSwift.DefaultRoot": promptSettings.destinationRoot
         ], forName: UserDefaults.argumentDomain)
+        let cancelledState = AppState()
+        cancelledState.selectedCards = [sources[1]]
+        cancelledState.startImport()
+        cancelledState.cancelImport()
+        precondition(cancelledState.isImporting && cancelledState.isCancelling)
+        for _ in 0..<200 {
+            if !cancelledState.isImporting { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        precondition(cancelledState.importCancelled && !cancelledState.isImporting && !cancelledState.isCancelling)
+        precondition(cancelledState.overallProgress == 0 && cancelledState.importReport?.result.cancelled == true)
+        let paused = AppState()
+        paused.selectedCards = [sources[1]]
+        paused.startImport()
+        for _ in 0..<200 {
+            if paused.alert != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        precondition(paused.alert?.buttons.count == 3)
+        paused.cancelImport()
+        precondition(paused.alert == nil && paused.importCancelled && !paused.isImporting)
         let promptState = AppState()
         promptState.selectedCards = Set([sources[1]])
         promptState.startImport()
@@ -351,7 +520,15 @@ struct RegressionChecks {
         precondition(promptState.processedCount == promptState.totalCount)
         let completedReport = promptState.lastImportReport
         precondition(completedReport?.contains("Destination: ") == true)
-        promptState.alert = nil
+        guard let completion = promptState.importReport else { preconditionFailure("Missing completion report") }
+        precondition(completion.destination == promptSettings.targetRoot)
+        precondition(completion.title == "All files skipped" && completion.result.skipped == 1)
+        precondition(completion.verb == "Copied" && !completion.hasIssues)
+        let ejectIssue = ImportReport(device: completion.device, destination: completion.destination, action: .move,
+                                      duration: .seconds(2), result: TransferResult(copied: 4, ejectFailures: ["Busy"]))
+        precondition(ejectIssue.hasIssues && ejectIssue.verb == "Moved" && ejectIssue.title.contains("eject"))
+
+        promptState.importReport = nil
         precondition(promptState.lastImportReport == completedReport, "Dismissing completion must retain the report")
 
         let reportFailures = (1...10).map { "/card/failed-\($0).ARW -> /output/failed-\($0).ARW: denied" }
@@ -391,11 +568,19 @@ struct RegressionChecks {
             let scanStart = Date()
             let scans = benchmark.scanSources([benchmarkSource])
             let scanSeconds = Date().timeIntervalSince(scanStart)
+            let summary = benchmark.importSummary(scans: scans)
+            precondition(summary == (2050, false))
+            print(String(format: "Scan including import preparation: %.3fs", Date().timeIntervalSince(scanStart)))
             let copyStart = Date()
             let copied = benchmark.runImport(scans: scans)
             let copySeconds = Date().timeIntervalSince(copyStart)
             precondition(copied.copied == 2050 && copied.failed == 0)
             print(String(format: "Synthetic APFS benchmark: 2,050 files (1,000 photos, 1,000 sidecars, 50 videos); scan %.3fs; copy %.3fs.", scanSeconds, copySeconds))
+
+            let countStart = Date()
+            let counts = benchmark.mediaCounts([benchmarkSource])
+            precondition(counts.photos == 1000 && counts.videos == 50 && counts.errors.isEmpty)
+            print(String(format: "Count-only scan: %.3fs", Date().timeIntervalSince(countStart)))
 
             // Exercise many comparison chunks without allocating the fixture in RAM.
             let largeSource = root.appendingPathComponent("large-card")
@@ -414,6 +599,6 @@ struct RegressionChecks {
             precondition(largeResult.skipped == 1 && largeResult.failed == 0)
             print("512 MiB prior-import comparison passed (measure peak memory with /usr/bin/time -l).")
         }
-        print("Passed: path containment, symlinks, missing and interrupted sources, denied writes, stale manifests, same-name progress, move commit, device management, saved default restoration, empty default, all targets, multi-card scans, regular files, sidecars, manifests, skip, keep-both, overwrite, failed overwrite preservation, legacy decoding, shared/date layout.")
+        print("Passed: capacity checks, safe cancellation, path containment, symlinks, missing and interrupted sources, denied writes, stale manifests, same-name progress, move commit, device management, saved default restoration, empty default, all targets, multi-card scans, regular files, sidecars, manifests, skip, keep-both, overwrite, failed overwrite preservation, legacy decoding, shared/date layout.")
     }
 }

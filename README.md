@@ -2,6 +2,15 @@
 
 Native macOS SwiftUI app for importing camera cards and other removable media into organized destination folders.
 
+## New in 2.2.0
+
+- Before copying or moving files, the importer checks free space on each destination volume. It includes sidecars and counts a full staged copy for overwrites. If space looks tight, it accounts for skipped duplicates and byte-verified prior imports. If capacity is unavailable or insufficient, the import stops before any files transfer. This estimate uses file sizes. Filesystem overhead and other writes can still affect free space.
+- Choose **Cancel Import** during preparation or transfer. If macOS is copying a large file, wait for the current copy operation to return. The importer discards uncommitted temporary files, keeps completed transfers and skips automatic ejection. Completed moves stay at the destination. Check **Last import report** for totals and errors before retrying.
+
+- Mounting a camera can select the matching profile for both card slots. Scan Media retries detection and leaves the source selection intact.
+- The completion dialog shows transfer totals, elapsed time, issues and a shortcut to the device folder. Last import report keeps the full text available for copying.
+- Media counts skip transfer planning, sidecar collection and sorting. Imports keep deterministic file order and duplicate checks.
+
 ## What It Does
 
 - Detects mounted removable volumes under `/Volumes` using common camera roots like `DCIM`, `PRIVATE`, `AVCHD`, `MP_ROOT`, `M4ROOT`, `XDROOT`, `CLIP`, and `CONTENTS`.
@@ -44,7 +53,8 @@ The default window opens at a fitted native size so the controls are visible wit
 1. Connect one or more SD cards, camera volumes, or external drives.
 2. Optionally use `Choose Source…` to add a manual source folder or drive.
 3. Select the sources to import from.
-4. Choose the device in Sources: Sony A1 II, DJI Avata 2, DJI Mini 5 Pro, DJI Pocket 4 Pro, or Misc.
+4. Check the device in Sources. When macOS mounts a camera or card, the app checks the USB product name associated with each mounted volume. Both slots of a connected camera can match even when one has no photos. For unknown USB devices it checks the disk model, volume name and a small sample of photos in DCIM. Refresh and Scan Media both retry detection. Scan Media keeps the selected sources and switches the profile if all selected sources match. To use a different profile, choose it after scanning. For the Sony A1 II, use USB Mass Storage mode. The app selects a device only when all selected sources match the same profile. Otherwise it keeps the current choice. Check it before importing, especially for cards reused across cameras.
+   - For video-only or unidentified cards, select just one card, choose the device and enable **Remember device for this card**. This overrides detection until unchecked. The option needs a volume UUID and may need setting again after formatting.
 5. Choose your import folder once, such as `/Volumes/kuva/import`. It is remembered automatically. Use `Change…` to choose a different folder.
 6. Review the output. Expand `Import options` to adjust organization, dates, media, duplicate policy, or eject behavior.
 7. Optionally scan media to preview counts.
@@ -93,7 +103,7 @@ Verify a built app and ZIP, optionally checking the intended release tag:
 
 ```bash
 python3 scripts/verify_app_bundle.py
-python3 scripts/verify_app_bundle.py v2.1.2
+python3 scripts/verify_app_bundle.py v2.2.0
 python3 -m unittest discover -s Tests -p 'test_*.py'
 ```
 

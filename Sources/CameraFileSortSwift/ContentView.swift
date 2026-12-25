@@ -94,6 +94,9 @@ struct ContentView: View {
                 datePatternDraft = newValue
             }
         }
+        .sheet(item: $appState.importReport) { report in
+            ImportReportView(report: report)
+        }
         .sheet(isPresented: $managingDevices) {
             DeviceManagementView().environmentObject(appState)
         }
@@ -142,9 +145,7 @@ struct ContentView: View {
                 Text(alert.message)
                 HStack {
                     Button("Cancel") {
-                        appState.alert = nil
-                        appState.isImporting = false
-                        appState.statusMessage = "Ready"
+                        appState.cancelImport()
                     }
                     Spacer()
                     ForEach(alert.buttons, id: \.title) { button in
@@ -192,16 +193,7 @@ private extension ContentView {
                     .help("View or copy the complete report from this app session")
             }
 
-            Button {
-                appState.saveSettings()
-                appState.startImport()
-            } label: {
-                Label(appState.isImporting ? "Importing" : "Import", systemImage: "arrow.down.doc.fill")
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(importTint)
-            .disabled(importButtonDisabled)
-            .help(importDisabledReason)
+            importAction()
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
@@ -226,7 +218,16 @@ private extension ContentView {
                 Button("Manage devices…") { managingDevices = true }
                     .buttonStyle(.link)
                     .disabled(appState.isImporting || appState.isScanning)
-                Text("Applies to all selected cards and folders.")
+                if let id = appState.singleCardID {
+                    Toggle("Remember device for this card", isOn: Binding(
+                        get: { appState.settings.cardDevices?[id] == appState.settings.activeDeviceID },
+                        set: { appState.rememberDevice($0) }
+                    ))
+                    .font(.caption)
+                    .disabled(appState.isImporting || appState.isScanning)
+                    .help("Use this device whenever this card mounts, overriding automatic detection.")
+                }
+                Text(appState.detectionMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -235,12 +236,12 @@ private extension ContentView {
 
             HStack(spacing: 8) {
                 Button {
-                    appState.refreshCards()
+                    appState.refreshCards(redetect: true)
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .disabled(appState.isImporting || appState.isScanning)
-                .help("Refresh mounted sources")
+                .help("Refresh sources and detect the camera")
 
                 Button {
                     appState.chooseSource()
@@ -620,18 +621,7 @@ private extension ContentView {
 
     var runActions: some View {
         VStack(spacing: 10) {
-            Button {
-                appState.saveSettings()
-                appState.startImport()
-            } label: {
-                Label(appState.isImporting ? "Importing..." : "Import Selected Media", systemImage: "arrow.down.doc.fill")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(importTint)
-            .controlSize(.large)
-            .disabled(importButtonDisabled)
-            .help(importDisabledReason)
+            importAction(expanded: true)
 
             Button {
                 appState.openDestination()
@@ -678,16 +668,7 @@ private extension ContentView {
             .buttonStyle(.bordered)
             .disabled(!canOpenDestination)
 
-            Button {
-                appState.saveSettings()
-                appState.startImport()
-            } label: {
-                Label(appState.isImporting ? "Importing" : "Import", systemImage: "arrow.down.doc.fill")
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(importTint)
-            .disabled(importButtonDisabled)
-            .help(importDisabledReason)
+            importAction()
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
@@ -814,9 +795,10 @@ private extension ContentView {
     }
 
     var statusHeadline: String {
-        if appState.isImporting { return "Importing" }
+        if appState.isImporting { return appState.statusMessage }
         if appState.isScanning { return "Scanning" }
         if appState.statusMessage == "Scan failed" { return "Scan failed" }
+        if appState.importCancelled { return "Cancelled" }
         if appState.importHadErrors { return "Needs attention" }
         if appState.processedCount > 0 && appState.processedCount == appState.totalCount {
             return "Complete"
@@ -854,6 +836,28 @@ private extension ContentView {
         return .secondary
     }
 
+    func importAction(expanded: Bool = false) -> some View {
+        let title = appState.isImporting
+            ? (appState.canCancelImport ? "Cancel Import" : appState.statusMessage)
+            : (expanded ? "Import Selected Media" : "Import")
+        return Button {
+            if appState.isImporting {
+                appState.cancelImport()
+            } else {
+                appState.saveSettings()
+                appState.startImport()
+            }
+        } label: {
+            Label(title, systemImage: appState.isImporting ? "stop.circle" : "arrow.down.doc.fill")
+                .frame(maxWidth: expanded ? .infinity : nil)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(importTint)
+        .controlSize(expanded ? .large : .regular)
+        .disabled(appState.isImporting ? !appState.canCancelImport : importButtonDisabled)
+        .help(appState.isImporting ? "Stop safely. Completed transfers are kept." : importDisabledReason)
+    }
+
     var importButtonDisabled: Bool {
         appState.isImporting || appState.isScanning || appState.selectedCards.isEmpty || !appState.destinationValid || appState.settings.destinationConfigurationError != nil
     }
@@ -865,9 +869,6 @@ private extension ContentView {
     }
 
     var importDisabledReason: String {
-        if appState.isImporting {
-            return "Import is already running"
-        }
         if appState.selectedCards.isEmpty {
             return "Select at least one source"
         }

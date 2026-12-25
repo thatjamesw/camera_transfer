@@ -6,8 +6,51 @@ import SwiftUI
 final class AppState: ObservableObject {
     @Published var settings: AppSettings
     @Published var detectedCards: [URL] = []
-    @Published var selectedCards: Set<URL> = []
-    @Published var isImporting = false
+    @Published var selectedCards: Set<URL> = [] {
+        didSet {
+            if oldValue != selectedCards { selectDetectedDevice() }
+        }
+    }
+    @Published private var identities: [URL: CameraIdentity] = [:]
+
+    var detectedDevice: ImportDevice? {
+        guard let id = CameraIdentity.selection(for: selectedCards, identities: identities, settings: settings) else { return nil }
+        return settings.availableDevices.first { $0.id == id }
+    }
+
+    var detectionMessage: String {
+        if let device = detectedDevice {
+            return device.id == settings.activeDeviceID ? "Detected " + device.name : "Detected " + device.name + " · Scan to switch"
+        }
+        return selectedCards.contains { identities[$0] != nil }
+            ? "No single camera match. Check the profile."
+            : "Applies to all selected cards and folders."
+    }
+
+    var singleCardID: String? {
+        guard selectedCards.count == 1, let card = selectedCards.first else { return nil }
+        return identities[card]?.volumeID
+    }
+
+    func rememberDevice(_ remember: Bool) {
+        guard let id = singleCardID else { return }
+        var saved = settings.cardDevices ?? [:]
+        saved[id] = remember ? settings.activeDeviceID : nil
+        settings.cardDevices = saved
+        saveSettings()
+    }
+
+    private func selectDetectedDevice() {
+        guard !isImporting, !isScanning, !selectedCards.isEmpty else { return }
+        guard let device = detectedDevice, device.id != settings.activeDeviceID else { return }
+        settings.activeDeviceID = device.id
+        saveSettings()
+        statusMessage = "Selected " + settings.selectedDevice.name
+    }
+    @Published private(set) var isImporting = false
+    @Published private(set) var isCancelling = false
+    @Published private(set) var importCancelled = false
+    private var cancellation = Progress(totalUnitCount: 1)
     @Published var isScanning = false
     @Published var statusMessage = "Ready"
     @Published var alert: AppAlert? = nil
@@ -19,6 +62,7 @@ final class AppState: ObservableObject {
     @Published var lastScanSummary: String = "Not scanned"
     @Published var processedCount: Int = 0
     @Published var totalCount: Int = 0
+    @Published var importReport: ImportReport?
     @Published var importHadErrors = false
     @Published var lastImportReport: String? = nil
 
@@ -173,9 +217,9 @@ final class AppState: ObservableObject {
         destinationValid = validateDestination(allowCreatablePath: true)
     }
 
-    func refreshCards() {
+    func refreshCards(redetect: Bool = false) {
         guard !isImporting else { return }
-        rebuildSources(selectAll: true)
+        rebuildSources(selectAll: true, redetect: redetect)
     }
 
     func scanMediaCounts() {
@@ -188,21 +232,45 @@ final class AppState: ObservableObject {
         statusMessage = "Scanning media..."
         isScanning = true
         let settings = settings
+        let mountedSources = sources.filter { identities[$0] != nil }
+        let generation = sourceRefreshGeneration
         DispatchQueue.global(qos: .userInitiated).async {
             let importer = Importer(settings: settings)
-            let scans = importer.scanSources(sources)
-            let photoCount = scans.reduce(0) { $0 + $1.photoFiles.count }
-            let videoCount = scans.reduce(0) { $0 + $1.videoFiles.count }
+            let (photoCount, videoCount, errors) = importer.mediaCounts(sources)
+            let refreshed = Dictionary(uniqueKeysWithValues: mountedSources.map {
+                ($0, CameraIdentity.read($0, settings: settings))
+            })
             let summary = "Photos: \(photoCount)  Videos: \(videoCount)"
             DispatchQueue.main.async {
                 self.isScanning = false
-                let errors = scans.flatMap(\.errors)
+                if generation == self.sourceRefreshGeneration {
+                    self.identities.merge(refreshed) { _, latest in latest }
+                }
+                self.selectDetectedDevice()
+                guard self.selectedCards == Set(sources) else {
+                    self.lastScanSummary = "Sources changed. Scan again."
+                    self.statusMessage = "Ready"
+                    return
+                }
                 self.lastScanSummary = errors.isEmpty ? summary : "Scan incomplete"
                 self.statusMessage = errors.isEmpty ? "Ready" : "Scan failed"
                 if !errors.isEmpty {
                     self.alert = AppAlert(title: "Cannot scan all files", message: errors.prefix(6).joined(separator: "\n"))
                 }
             }
+        }
+    }
+
+    var canCancelImport: Bool { isImporting && !isCancelling && overallProgress < 1 }
+
+    func cancelImport() {
+        guard canCancelImport else { return }
+        cancellation.cancel()
+        isCancelling = true
+        statusMessage = "Cancelling…"
+        if alert?.buttons.isEmpty == false {
+            alert = nil
+            finishImport(TransferResult(cancelled: true), settings: settings, duration: .zero)
         }
     }
 
@@ -234,6 +302,9 @@ final class AppState: ObservableObject {
             return
         }
         let settings = settings
+        cancellation = Progress(totalUnitCount: 1)
+        let token = cancellation
+        importCancelled = false
         isImporting = true
         importHadErrors = false
         statusMessage = "Scanning files..."
@@ -245,12 +316,15 @@ final class AppState: ObservableObject {
         totalCount = 0
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let importer = Importer(settings: settings)
+            let importer = Importer(settings: settings, cancellation: token)
             let scans = importer.scanSources(sources)
-            let duplicateFound = scans.contains { $0.hasDuplicates }
-            let totalFiles = importer.transferFileCount(scans: scans)
+            let (totalFiles, needsPrompt) = importer.importSummary(scans: scans)
 
             DispatchQueue.main.async {
+                if token.isCancelled {
+                    self.finishImport(TransferResult(cancelled: true), settings: settings, duration: .zero)
+                    return
+                }
                 let errors = scans.flatMap(\.errors)
                 if !errors.isEmpty {
                     self.isImporting = false
@@ -267,7 +341,7 @@ final class AppState: ObservableObject {
                     return
                 }
                 self.totalCount = totalFiles
-                if duplicateFound && settings.duplicatePolicy == .prompt {
+                if needsPrompt {
                     self.alert = AppAlert(
                         title: "Duplicates detected",
                         message: "How should duplicates be handled?",
@@ -289,20 +363,24 @@ final class AppState: ObservableObject {
     }
 
     private func runImport(with policy: DuplicatePolicy, scans: [SourceScan], settings: AppSettings, importDate: Date) {
-        statusMessage = "Importing..."
+        statusMessage = "Checking disk space…"
+        let token = cancellation
 
         DispatchQueue.global(qos: .userInitiated).async {
             var mutableSettings = settings
             mutableSettings.duplicatePolicy = policy
-            let importer = Importer(settings: mutableSettings, importDate: importDate)
+            let importer = Importer(settings: mutableSettings, importDate: importDate, cancellation: token)
             let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: "Importing camera media")
             defer { ProcessInfo.processInfo.endActivity(activity) }
             var lastProgress = Date.distantPast
+            let start = ContinuousClock.now
             let result = importer.runImport(scans: scans) { update in
                 let now = Date()
                 guard now.timeIntervalSince(lastProgress) >= 0.1 || update.overallProgress == 1 else { return }
                 lastProgress = now
                 DispatchQueue.main.async {
+                    if !self.isCancelling && self.currentCardName.isEmpty { self.statusMessage = "Importing…" }
+                    if update.overallProgress == 1 && !self.isCancelling { self.statusMessage = "Finishing…" }
                     self.currentCardName = update.currentCard
                     self.currentFileName = update.currentFile
                     self.cardProgress = update.cardProgress
@@ -311,29 +389,36 @@ final class AppState: ObservableObject {
                 }
             }
 
+            let duration = start.duration(to: .now)
             DispatchQueue.main.async {
-                self.isImporting = false
-                self.importHadErrors = result.failed > 0 || !result.ejectFailures.isEmpty
-                self.lastImportReport = "Destination: \(settings.targetRoot.path)\n\n" + result.report(action: settings.action)
-                self.cardProgress = 1
-                self.overallProgress = 1
-                self.processedCount = self.totalCount
-                let verb = settings.action == .move ? "Moved" : "Copied"
-                self.statusMessage = "Done. \(verb) \(result.copied), skipped \(result.skipped), failed \(result.failed)."
-                let transferFailureMessage = result.transferFailures.isEmpty
-                    ? ""
-                    : "\n\nTransfer failures:\n" + result.transferFailures.prefix(6).joined(separator: "\n")
-                        + (result.transferFailures.count > 6 ? "\n...and \(result.transferFailures.count - 6) more." : "")
-                let ejectFailureMessage = result.ejectFailures.isEmpty
-                    ? ""
-                    : "\n\nEject issues:\n" + result.ejectFailures.joined(separator: "\n")
-                self.alert = AppAlert(
-                    title: self.importHadErrors ? "Import finished with errors" : "Import complete",
-                    message: "\(verb) \(result.copied). Skipped \(result.skipped). Duplicates \(result.duplicates). Failed \(result.failed)." + transferFailureMessage + ejectFailureMessage
-                )
-                self.refreshCards()
+                self.finishImport(result, settings: settings, duration: duration)
             }
         }
+    }
+
+    private func finishImport(_ result: TransferResult, settings: AppSettings, duration: Duration) {
+        let report = ImportReport(device: settings.selectedDevice.name, destination: settings.targetRoot,
+                                  action: settings.action, duration: duration, result: result)
+        isImporting = false
+        isCancelling = false
+        importCancelled = result.cancelled
+        importHadErrors = report.hasIssues
+        lastImportReport = "Destination: \(report.destination.path)\n\n" + result.report(action: settings.action)
+        statusMessage = report.title
+        if let message = result.preflightError {
+            alert = AppAlert(title: report.title, message: result.transferFailures.first ?? message)
+            return
+        }
+        processedCount = result.copied + result.skipped + result.failed
+        if result.cancelled {
+            currentFileName = ""
+            overallProgress = totalCount > 0 ? Double(processedCount) / Double(totalCount) : 0
+        } else {
+            overallProgress = 1
+            cardProgress = 1
+            refreshCards()
+        }
+        importReport = report
     }
 
     func importDatePreview() -> String {
@@ -507,6 +592,15 @@ final class AppState: ObservableObject {
         let volumeURL = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
         let volumeName = notification.userInfo?[NSWorkspace.localizedVolumeNameUserInfoKey] as? String
         rebuildSources(selectAll: false, autoSelectNewSources: true)
+        // A second slot can mount before its USB parent is available.
+        if notification.name == NSWorkspace.didMountNotification {
+            let generation = sourceRefreshGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.sourceRefreshGeneration == generation, !self.isImporting,
+                      self.detectedDevice == nil else { return }
+                self.rebuildSources(selectAll: false, autoSelectNewSources: true, redetect: true)
+            }
+        }
 
         guard !isImporting else { return }
         destinationRootDidChange()
@@ -524,13 +618,17 @@ final class AppState: ObservableObject {
 
     private var sourceRefreshGeneration = 0
 
-    private func rebuildSources(selectAll: Bool, autoSelectNewSources: Bool = false) {
+    private func rebuildSources(selectAll: Bool, autoSelectNewSources: Bool = false, redetect: Bool = false) {
         sourceRefreshGeneration += 1
         let generation = sourceRefreshGeneration
         let paths = settings.includePaths
         let manual = manualSources
+        let detectionSettings = settings
         DispatchQueue.global(qos: .utility).async {
             let detected = CameraScanner.detectCards(includePaths: paths)
+            let identities = Dictionary(uniqueKeysWithValues: detected.map {
+                ($0, CameraIdentity.read($0, settings: detectionSettings))
+            })
             let existing = manual.filter { FileManager.default.fileExists(atPath: $0.path) }
             var seen = Set<String>()
             let unique = (detected + existing).filter { seen.insert($0.standardizedFileURL.path).inserted }
@@ -539,6 +637,8 @@ final class AppState: ObservableObject {
                 let previousDetected = Set(self.detectedCards.map(\.path))
                 let previousSelected = Set(self.selectedCards.map(\.path))
                 self.manualSources = existing
+                let changed = self.selectedCards.contains { self.identities[$0] != identities[$0] }
+                self.identities = identities
                 self.detectedCards = unique
                 if selectAll {
                     self.selectedCards = Set(unique)
@@ -547,6 +647,9 @@ final class AppState: ObservableObject {
                         previousSelected.contains($0.path) ||
                         (autoSelectNewSources && !previousDetected.contains($0.path))
                     })
+                }
+                if (redetect || changed) && previousSelected == Set(self.selectedCards.map(\.path)) {
+                    self.selectDetectedDevice()
                 }
             }
         }
