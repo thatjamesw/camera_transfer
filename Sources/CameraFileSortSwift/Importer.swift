@@ -72,7 +72,17 @@ struct Importer {
     let importDate: Date
     private let formatter: Locked<DateFormatter>
 
-    init(settings: AppSettings, importDate: Date = Date()) {
+    private let cancellation: Progress
+    private let stageCopy: (URL, URL) throws -> Void
+    private let capacity: (URL) throws -> DestinationCapacity
+
+    init(settings: AppSettings, importDate: Date = Date(),
+         cancellation: Progress = Progress(totalUnitCount: 1),
+         stageCopy: @escaping (URL, URL) throws -> Void = FileManager.default.copyItem(at:to:),
+         capacity: @escaping (URL) throws -> DestinationCapacity = DestinationCapacity.read) {
+        self.cancellation = cancellation
+        self.capacity = capacity
+        self.stageCopy = stageCopy
         self.settings = settings
         self.importDate = importDate
         let formatter = DateFormatter()
@@ -99,6 +109,7 @@ struct Importer {
     }
 
     private func scanSources(_ sources: [URL], countsOnly: Bool) -> [SourceScan] {
+        guard !cancellation.isCancelled else { return [] }
         let scanCount = sources.count
         guard scanCount > 0 else { return [] }
 
@@ -114,14 +125,14 @@ struct Importer {
             var photoFiles: [URL] = []
             var videoFiles: [URL] = []
             var companionFiles: [URL] = []
-            enumerateFiles(in: source, includeDates: !countsOnly && settings.dateSource == .fileDate, errors: &scanErrors) { file in
+            enumerateFiles(in: source, countsOnly: countsOnly, errors: &scanErrors) { file in
                 let ext = file.pathExtensionWithDot.lowercased()
                 if includePhotos && photos.contains(ext) { photoFiles.append(file) }
                 else if includeVideos && videos.contains(ext) { videoFiles.append(file) }
                 else if !countsOnly && companions.contains(ext) { companionFiles.append(file) }
             }
             // Only transfers need stable ordering. Sidecars are sorted within their group.
-            if !countsOnly {
+            if !countsOnly && !cancellation.isCancelled {
                 photoFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
                 videoFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             }
@@ -146,10 +157,12 @@ struct Importer {
         var count = 0
         var needsPrompt = false
         for scan in scans {
+            if cancellation.isCancelled { break }
             let entries = buildTransferEntries(for: scan, photoDir: photoDir, videoDir: videoDir)
             count += entries.count
             guard settings.duplicatePolicy == .prompt, !needsPrompt else { continue }
             needsPrompt = entries.contains { entry in
+                if cancellation.isCancelled { return true }
                 let path = destinationDir(type: entry.type, fileURL: entry.dateReferenceFile, fallback: entry.fallbackDir)
                     .appendingPathComponent(entry.file.lastPathComponent).path
                 return !seen.insert(path.lowercased()).inserted ||
@@ -160,6 +173,7 @@ struct Importer {
     }
 
     func runImport(scans: [SourceScan], onProgress: ((ProgressUpdate) -> Void)? = nil) -> TransferResult {
+        guard !cancellation.isCancelled else { return TransferResult(cancelled: true) }
         var result = TransferResult()
         if let error = settings.destinationConfigurationError {
             result.failed = 1
@@ -184,6 +198,7 @@ struct Importer {
             buildTransferEntries(for: scan, photoDir: photoDir, videoDir: videoDir)
         }
         let totalFiles = cardEntries.reduce(0) { $0 + $1.count }
+        guard !cancellation.isCancelled else { return TransferResult(cancelled: true) }
         if totalFiles == 0 {
             return result
         }
@@ -191,7 +206,19 @@ struct Importer {
         let importState = ImportState()
         let previousImports = previousImportCandidates(for: cardEntries)
 
+        do {
+            try checkSpace(for: cardEntries, previousImports: previousImports)
+        } catch is CancellationError {
+            return TransferResult(cancelled: true)
+        } catch let error as SpaceShortfall {
+            return TransferResult(preflightError: error.localizedDescription)
+        } catch {
+            return TransferResult(failed: 1, transferFailures: [error.localizedDescription],
+                                  preflightError: "Could not verify the transfer size or destination.")
+        }
+
         for (scan, cardFiles) in zip(importScans, cardEntries) {
+            if cancellation.isCancelled { break }
             let cardName = scan.source.lastPathComponent
             processEntries(
                 cardFiles,
@@ -205,8 +232,10 @@ struct Importer {
 
         result = importState.snapshotResult()
 
-        if settings.ejectAfter && result.failed == 0 {
+        result.cancelled = cancellation.isCancelled
+        if settings.ejectAfter && result.failed == 0 && !result.cancelled {
             for target in ejectTargets(for: scans) {
+                if cancellation.isCancelled { result.cancelled = true; break }
                 if let failure = eject(target: target) {
                     result.ejectFailures.append("\(target.displayName): \(failure)")
                 }
@@ -216,7 +245,7 @@ struct Importer {
         return result
     }
 
-    private func enumerateFiles(in source: URL, includeDates: Bool, errors: inout [String], visit: (URL) -> Void) {
+    private func enumerateFiles(in source: URL, countsOnly: Bool, errors: inout [String], visit: (URL) -> Void) {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory),
               isDirectory.boolValue, FileManager.default.isReadableFile(atPath: source.path) else {
@@ -224,7 +253,8 @@ struct Importer {
             return
         }
         var keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey]
-        if includeDates { keys += [.creationDateKey, .contentModificationDateKey] }
+        if !countsOnly { keys.append(.fileSizeKey) }
+        if !countsOnly && settings.dateSource == .fileDate { keys += [.creationDateKey, .contentModificationDateKey] }
         let failures = Locked<[String]>([])
         guard let enumerator = FileManager.default.enumerator(
             at: source.resolvingSymlinksInPath(),
@@ -240,6 +270,7 @@ struct Importer {
         }
 
         for case let url as URL in enumerator {
+            if cancellation.isCancelled { break }
             do {
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 if values.isRegularFile == true, values.isSymbolicLink != true {
@@ -272,7 +303,7 @@ struct Importer {
 
     private func uniqueMediaFiles(_ files: [URL], seenFiles: inout Set<String>) -> [URL] {
         files.filter { file in
-            seenFiles.insert(mediaIdentity(for: file)).inserted
+            !cancellation.isCancelled && seenFiles.insert(mediaIdentity(for: file)).inserted
         }
     }
 
@@ -306,6 +337,7 @@ struct Importer {
                 entries.append(TransferEntry(file: file, dateReferenceFile: reference, fallbackDir: directory, type: type))
             }
             for file in files {
+                if cancellation.isCancelled { break }
                 add(file, reference: file)
                 guard !companions.isEmpty, let siblings = companions[CompanionKey(file)] else { continue }
                 for companion in siblings.sorted(by: { $0.path < $1.path }) {
@@ -316,6 +348,49 @@ struct Importer {
         if shouldInclude(.photo) { append(scan.photoFiles, type: .photo, directory: photoDir) }
         if shouldInclude(.video) { append(scan.videoFiles, type: .video, directory: videoDir) }
         return entries
+    }
+
+    private func checkSpace(for cards: [[TransferEntry]], previousImports: [String: [URL]]) throws {
+        var destinations: [URL: DestinationCapacity] = [:]
+        // The first pass is an upper bound. Only pay for collision checks and
+        // byte comparisons if the entire selection might not fit.
+        for refine in [false, true] {
+            var budget = ImportSpaceBudget()
+            for entry in cards.joined() {
+                if cancellation.isCancelled { throw CancellationError() }
+                let directory = destinationDir(type: entry.type, fileURL: entry.dateReferenceFile, fallback: entry.fallbackDir)
+                if destinations[directory] == nil {
+                    do { destinations[directory] = try capacity(directory) }
+                    catch { throw importError("Cannot check available space at \(directory.path). \(error.localizedDescription)") }
+                }
+                guard let disk = destinations[directory] else { throw CocoaError(.fileReadUnknown) }
+                var skipTarget: URL?
+                if refine {
+                    let target = directory.appendingPathComponent(entry.file.lastPathComponent)
+                    if settings.duplicatePolicy == .skip || settings.duplicatePolicy == .prompt {
+                        if FileManager.default.fileExists(atPath: target.path) { continue }
+                        skipTarget = target
+                    }
+                    if alreadyImported(entry.file, target: target, previousImports: previousImports) { continue }
+                }
+                guard let size = try? entry.file.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+                    throw importError("Cannot determine the size of " + entry.file.path)
+                }
+                budget.reserve(bytes: Int64(size), on: disk, skipTarget: skipTarget)
+            }
+            if cancellation.isCancelled { throw CancellationError() }
+            guard let shortage = budget.shortfall else { return }
+            if refine { throw shortage }
+        }
+    }
+
+    private func alreadyImported(_ file: URL, target: URL, previousImports: [String: [URL]]) -> Bool {
+        guard let candidates = previousImports[file.lastPathComponent.lowercased()],
+              !FileManager.default.fileExists(atPath: target.path) else { return false }
+        return candidates.contains {
+            !cancellation.isCancelled && $0.deletingLastPathComponent() != target.deletingLastPathComponent()
+                && identicalContents(file, $0)
+        }
     }
 
     private func processEntries(
@@ -332,6 +407,7 @@ struct Importer {
         let keepBoth = settings.duplicatePolicy == .keepBoth ? keepBothTargets(for: entries) : ([:], 0)
         state.recordDuplicates(keepBoth.1)
         for entry in entries {
+            if cancellation.isCancelled { break }
             autoreleasepool {
                 let startedProgress = state.markStarted(
                     cardName: cardName,
@@ -340,20 +416,18 @@ struct Importer {
                     totalFiles: totalFiles
                 )
                 onProgress?(startedProgress)
+                if cancellation.isCancelled { return }
 
                 let actualDestDir = destinationDir(type: entry.type, fileURL: entry.dateReferenceFile, fallback: entry.fallbackDir)
                 let proposedTarget = actualDestDir.appendingPathComponent(entry.file.lastPathComponent)
                 // Same-day collisions still use the user's duplicate policy. A verified
                 // copy in another date folder needs no additional import (or source deletion).
-                if let candidates = previousImports[entry.file.lastPathComponent.lowercased()],
-                   !FileManager.default.fileExists(atPath: proposedTarget.path),
-                   candidates.contains(where: {
-                       $0.deletingLastPathComponent() != actualDestDir && identicalContents(entry.file, $0)
-                   }) {
+                if alreadyImported(entry.file, target: proposedTarget, previousImports: previousImports) {
                     state.recordPreviouslyImported()
                     onProgress?(state.markCompleted(cardName: cardName, fileName: entry.file.lastPathComponent, cardTotal: entries.count, totalFiles: totalFiles))
                     return
                 }
+                if cancellation.isCancelled { return }
                 let target = keepBoth.0[entry.file] ?? proposedTarget
                 let resolution = state.resolveDestination(
                     proposedTarget: target,
@@ -366,6 +440,7 @@ struct Importer {
                     onProgress?(progress)
                 case .transfer(let finalTarget):
                     let outcome = moveOrCopy(entry.file, to: finalTarget)
+                    if case .cancelled = outcome { return }
                     state.finishTransfer(
                         source: entry.file,
                         target: finalTarget,
@@ -390,6 +465,7 @@ struct Importer {
             guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == false,
                   let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) else { continue }
             for case let file as URL in enumerator {
+                if cancellation.isCancelled { return [:] }
                 guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { continue }
                 if values.isSymbolicLink == true {
                     enumerator.skipDescendants()
@@ -419,6 +495,7 @@ struct Importer {
             let previous = try FileHandle(forReadingFrom: existing)
             defer { try? previous.close() }
             while true {
+                if cancellation.isCancelled { return false }
                 // FileHandle's autoreleased buffers must not accumulate across a video.
                 let (matches, finished) = try autoreleasepool {
                     let left = try input.read(upToCount: 1024 * 1024) ?? Data()
@@ -452,6 +529,7 @@ struct Importer {
             let group = groups[entry.dateReferenceFile.deletingPathExtension()] ?? []
             var suffix = 0
             while true {
+                if cancellation.isCancelled { return ([:], 0) }
                 let candidates = group.map { member -> URL in
                     let directory = destinationDir(type: member.type, fileURL: member.dateReferenceFile, fallback: member.fallbackDir)
                     let base = member.file.deletingPathExtension().lastPathComponent
@@ -517,7 +595,8 @@ struct Importer {
                 throw importError("Source is no longer a regular file.")
             }
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try fm.copyItem(at: file, to: staging)
+            if cancellation.isCancelled { return .cancelled }
+            try stageCopy(file, staging)
             let copiedAttributes = try fm.attributesOfItem(atPath: staging.path)
             let currentAttributes = try fm.attributesOfItem(atPath: file.path)
             guard attributes[.size] as? NSNumber == copiedAttributes[.size] as? NSNumber,
@@ -527,6 +606,8 @@ struct Importer {
             }
             // Commit on the destination filesystem; non-overwrite must never replace a late arrival.
             try validateOutput(target)
+            // Once commit begins, finish it and the move cleanup as one unit.
+            if cancellation.isCancelled { return .cancelled }
             if settings.duplicatePolicy == .overwrite && fm.fileExists(atPath: target.path) {
                 _ = try fm.replaceItemAt(target, withItemAt: staging, options: [.usingNewMetadataOnly])
             } else {
@@ -922,6 +1003,7 @@ private enum DestinationResolution {
 }
 
 private enum TransferOutcome {
+    case cancelled
     case success
     case failure(String)
 }
@@ -949,6 +1031,7 @@ private final class ImportState {
 
     func finishTransfer(source: URL, target: URL, outcome: TransferOutcome) {
         switch outcome {
+        case .cancelled: return
         case .success:
             result.copied += 1
         case .failure(let message):

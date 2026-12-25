@@ -260,10 +260,14 @@ struct TransferResult {
     var failed: Int = 0
     var transferFailures: [String] = []
     var ejectFailures: [String] = []
+    var cancelled = false
+    var preflightError: String? = nil
 
     func report(action: TransferAction) -> String {
         let verb = action == .move ? "Moved" : "Copied"
         var sections = ["\(verb) \(copied). Skipped \(skipped). Duplicates \(duplicates). Failed \(failed)."]
+        if cancelled { sections.insert("Import cancelled.", at: 0) }
+        if let preflightError { sections.insert(preflightError, at: 0) }
         if !transferFailures.isEmpty {
             sections.append("Transfer failures:\n" + transferFailures.joined(separator: "\n"))
         }
@@ -282,9 +286,11 @@ struct ImportReport: Identifiable {
     let duration: Duration
     let result: TransferResult
 
-    var hasIssues: Bool { result.failed > 0 || !result.ejectFailures.isEmpty }
+    var hasIssues: Bool { result.preflightError != nil || result.failed > 0 || !result.ejectFailures.isEmpty }
     var verb: String { action == .move ? "Moved" : "Copied" }
     var title: String {
+        if result.cancelled { return "Import cancelled" }
+        if result.preflightError != nil { return "Import stopped before transfer" }
         if result.failed > 0 { return result.copied == 0 && result.skipped == 0 ? "Import failed" : "Import finished with errors" }
         if !result.ejectFailures.isEmpty { return "Import complete with eject issues" }
         if result.copied == 0 && result.skipped > 0 { return "All files skipped" }

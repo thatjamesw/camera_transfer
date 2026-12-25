@@ -47,7 +47,10 @@ final class AppState: ObservableObject {
         saveSettings()
         statusMessage = "Selected " + settings.selectedDevice.name
     }
-    @Published var isImporting = false
+    @Published private(set) var isImporting = false
+    @Published private(set) var isCancelling = false
+    @Published private(set) var importCancelled = false
+    private var cancellation = Progress(totalUnitCount: 1)
     @Published var isScanning = false
     @Published var statusMessage = "Ready"
     @Published var alert: AppAlert? = nil
@@ -258,6 +261,19 @@ final class AppState: ObservableObject {
         }
     }
 
+    var canCancelImport: Bool { isImporting && !isCancelling && overallProgress < 1 }
+
+    func cancelImport() {
+        guard canCancelImport else { return }
+        cancellation.cancel()
+        isCancelling = true
+        statusMessage = "Cancelling…"
+        if alert?.buttons.isEmpty == false {
+            alert = nil
+            finishImport(TransferResult(cancelled: true), settings: settings, duration: .zero)
+        }
+    }
+
     func startImport() {
         guard !isImporting, !isScanning else { return }
         let sources = selectedCards.sorted { $0.path < $1.path }
@@ -286,6 +302,9 @@ final class AppState: ObservableObject {
             return
         }
         let settings = settings
+        cancellation = Progress(totalUnitCount: 1)
+        let token = cancellation
+        importCancelled = false
         isImporting = true
         importHadErrors = false
         statusMessage = "Scanning files..."
@@ -297,11 +316,15 @@ final class AppState: ObservableObject {
         totalCount = 0
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let importer = Importer(settings: settings)
+            let importer = Importer(settings: settings, cancellation: token)
             let scans = importer.scanSources(sources)
             let (totalFiles, needsPrompt) = importer.importSummary(scans: scans)
 
             DispatchQueue.main.async {
+                if token.isCancelled {
+                    self.finishImport(TransferResult(cancelled: true), settings: settings, duration: .zero)
+                    return
+                }
                 let errors = scans.flatMap(\.errors)
                 if !errors.isEmpty {
                     self.isImporting = false
@@ -340,12 +363,13 @@ final class AppState: ObservableObject {
     }
 
     private func runImport(with policy: DuplicatePolicy, scans: [SourceScan], settings: AppSettings, importDate: Date) {
-        statusMessage = "Importing..."
+        statusMessage = "Checking disk space…"
+        let token = cancellation
 
         DispatchQueue.global(qos: .userInitiated).async {
             var mutableSettings = settings
             mutableSettings.duplicatePolicy = policy
-            let importer = Importer(settings: mutableSettings, importDate: importDate)
+            let importer = Importer(settings: mutableSettings, importDate: importDate, cancellation: token)
             let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: "Importing camera media")
             defer { ProcessInfo.processInfo.endActivity(activity) }
             var lastProgress = Date.distantPast
@@ -355,6 +379,8 @@ final class AppState: ObservableObject {
                 guard now.timeIntervalSince(lastProgress) >= 0.1 || update.overallProgress == 1 else { return }
                 lastProgress = now
                 DispatchQueue.main.async {
+                    if !self.isCancelling && self.currentCardName.isEmpty { self.statusMessage = "Importing…" }
+                    if update.overallProgress == 1 && !self.isCancelling { self.statusMessage = "Finishing…" }
                     self.currentCardName = update.currentCard
                     self.currentFileName = update.currentFile
                     self.cardProgress = update.cardProgress
@@ -363,20 +389,36 @@ final class AppState: ObservableObject {
                 }
             }
 
-            let report = ImportReport(device: settings.selectedDevice.name, destination: settings.targetRoot,
-                                      action: settings.action, duration: start.duration(to: .now), result: result)
+            let duration = start.duration(to: .now)
             DispatchQueue.main.async {
-                self.isImporting = false
-                self.importHadErrors = report.hasIssues
-                self.lastImportReport = "Destination: \(settings.targetRoot.path)\n\n" + result.report(action: settings.action)
-                self.cardProgress = 1
-                self.overallProgress = 1
-                self.processedCount = self.totalCount
-                self.statusMessage = report.title
-                self.importReport = report
-                self.refreshCards()
+                self.finishImport(result, settings: settings, duration: duration)
             }
         }
+    }
+
+    private func finishImport(_ result: TransferResult, settings: AppSettings, duration: Duration) {
+        let report = ImportReport(device: settings.selectedDevice.name, destination: settings.targetRoot,
+                                  action: settings.action, duration: duration, result: result)
+        isImporting = false
+        isCancelling = false
+        importCancelled = result.cancelled
+        importHadErrors = report.hasIssues
+        lastImportReport = "Destination: \(report.destination.path)\n\n" + result.report(action: settings.action)
+        statusMessage = report.title
+        if let message = result.preflightError {
+            alert = AppAlert(title: report.title, message: result.transferFailures.first ?? message)
+            return
+        }
+        processedCount = result.copied + result.skipped + result.failed
+        if result.cancelled {
+            currentFileName = ""
+            overallProgress = totalCount > 0 ? Double(processedCount) / Double(totalCount) : 0
+        } else {
+            overallProgress = 1
+            cardProgress = 1
+            refreshCards()
+        }
+        importReport = report
     }
 
     func importDatePreview() -> String {

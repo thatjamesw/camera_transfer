@@ -4,6 +4,9 @@ Native macOS SwiftUI app for importing camera cards and other removable media in
 
 ## New in 2.2.0
 
+- Before copying or moving files, the importer checks free space on each destination volume. It includes sidecars and counts a full staged copy for overwrites. If space looks tight, it accounts for skipped duplicates and byte-verified prior imports. If capacity is unavailable or insufficient, the import stops before any files transfer. This estimate uses file sizes. Filesystem overhead and other writes can still affect free space.
+- Choose **Cancel Import** during preparation or transfer. If macOS is copying a large file, wait for the current copy operation to return. The importer discards uncommitted temporary files, keeps completed transfers and skips automatic ejection. Completed moves stay at the destination. Check **Last import report** for totals and errors before retrying.
+
 - Mounting a camera can select the matching profile for both card slots. Scan Media retries detection and leaves the source selection intact.
 - The completion dialog shows transfer totals, elapsed time, issues and a shortcut to the device folder. Last import report keeps the full text available for copying.
 - Media counts skip transfer planning, sidecar collection and sorting. Imports keep deterministic file order and duplicate checks.

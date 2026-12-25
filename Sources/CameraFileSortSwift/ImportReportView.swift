@@ -9,9 +9,9 @@ struct ImportReportView: View {
         let result = report.result
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 12) {
-                Image(systemName: report.hasIssues ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                Image(systemName: result.cancelled ? "stop.circle.fill" : (report.hasIssues ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
                     .font(.system(size: 34))
-                    .foregroundStyle(report.hasIssues ? Color.orange : .green)
+                    .foregroundStyle(result.cancelled || report.hasIssues ? Color.orange : .green)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(report.title).font(.title2.weight(.semibold))
@@ -37,6 +37,10 @@ struct ImportReportView: View {
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 14)
             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+            if result.cancelled {
+                Text("Completed transfers were kept. Remaining files were left on the source.")
+                    .foregroundStyle(.secondary)
+            }
             Label(report.destination.path, systemImage: "folder")
                 .lineLimit(1).truncationMode(.middle)
                 .help(report.destination.path)

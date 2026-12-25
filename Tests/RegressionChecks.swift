@@ -48,6 +48,66 @@ struct RegressionChecks {
         precondition(sony.match(in: settings) == nil)
     }
 
+    static func checkSpaceAndCancellation(root: URL, settings: AppSettings) throws {
+        let fm = FileManager.default
+        var config = settings
+        config.destinationRoot = root.appendingPathComponent("space-output").path
+        config.action = .move
+        let source = root.appendingPathComponent("space-card")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        let first = source.appendingPathComponent("A.JPG")
+        let second = source.appendingPathComponent("B.MP4")
+        let sidecar = source.appendingPathComponent("A.XMP")
+        for url in [first, second, sidecar] { try Data("1234".utf8).write(to: url) }
+        func space(_ bytes: Int64) -> (URL) -> DestinationCapacity {
+            { _ in DestinationCapacity(volume: root, available: bytes, caseSensitive: true) }
+        }
+        var budget = ImportSpaceBudget()
+        budget.reserve(bytes: 8, on: space(8)(root), skipTarget: first)
+        budget.reserve(bytes: 8, on: space(8)(root), skipTarget: first)
+        let external = DestinationCapacity(volume: source, available: 5, caseSensitive: true)
+        budget.reserve(bytes: 5, on: external, skipTarget: nil)
+        precondition(budget.shortfall == nil)
+        budget.reserve(bytes: 1, on: external, skipTarget: nil)
+        precondition(budget.shortfall?.volume == source && budget.shortfall?.required == 6)
+        let low = Importer(settings: config, capacity: space(11))
+        let scans = low.scanSources([source])
+        let blocked = low.runImport(scans: scans)
+        precondition(blocked.preflightError?.contains("Not enough space") == true)
+        precondition(!fm.fileExists(atPath: config.destinationRoot) && fm.fileExists(atPath: first.path))
+        let unknown = Importer(settings: config, capacity: { _ in throw CocoaError(.fileReadUnknown) })
+        precondition(unknown.runImport(scans: scans).preflightError != nil)
+        let target = config.targetRoot.appendingPathComponent("photo/A.JPG")
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("existing".utf8).write(to: target)
+        for policy in [DuplicatePolicy.keepBoth, .overwrite] {
+            config.duplicatePolicy = policy
+            precondition(Importer(settings: config, capacity: space(8)).runImport(scans: scans).preflightError != nil)
+        }
+        let token = Progress(totalUnitCount: 1)
+        let interrupted = Importer(settings: config, cancellation: token, stageCopy: { file, staging in
+            try fm.copyItem(at: file, to: staging)
+            token.cancel()
+        }, capacity: space(12)).runImport(scans: scans)
+        precondition(interrupted.cancelled && interrupted.copied == 0 && interrupted.failed == 0)
+        let preserved = try Data(contentsOf: target)
+        let contents = try fm.contentsOfDirectory(atPath: target.deletingLastPathComponent().path)
+        precondition(preserved == Data("existing".utf8) && contents == ["A.JPG"] && fm.fileExists(atPath: first.path))
+        config.duplicatePolicy = .skip
+        let stop = Progress(totalUnitCount: 1)
+        let partial = Importer(settings: config, cancellation: stop, capacity: space(8)).runImport(scans: scans) {
+            if $0.overallIndex == 2 { stop.cancel() }
+        }
+        precondition(partial.cancelled && partial.skipped == 1 && partial.copied == 1 && partial.failed == 0)
+        precondition(partial.report(action: .move).contains("cancelled"))
+        precondition(fm.fileExists(atPath: first.path) && fm.fileExists(atPath: second.path))
+        precondition(!fm.fileExists(atPath: sidecar.path))
+        precondition(fm.fileExists(atPath: config.targetRoot.appendingPathComponent("photo/A.XMP").path))
+        let retry = Importer(settings: config, capacity: space(4))
+        let done = retry.runImport(scans: retry.scanSources([source]))
+        precondition(!done.cancelled && done.copied == 1 && done.skipped == 1)
+    }
+
     @MainActor static func main() async throws {
         if CommandLine.arguments.contains("--sony-dual-slot") {
             // Optional read-only hardware test. Do not run any import on the camera.
@@ -90,6 +150,7 @@ struct RegressionChecks {
         settings.ejectAfter = false
         settings.dateSource = .none
         settings.duplicatePolicy = .skip
+        try checkSpaceAndCancellation(root: root, settings: settings)
         let photo = try write("card1/A.JPG", "photo")
         _ = try write("card1/A.XMP", "sidecar")
         _ = try write("card2/B.MP4", "video")
@@ -174,7 +235,9 @@ struct RegressionChecks {
         for policy in DuplicatePolicy.allCases {
             daily.duplicatePolicy = policy
             daily.action = .move
-            secondDay = Importer(settings: daily, importDate: dayB)
+            secondDay = Importer(settings: daily, importDate: dayB, capacity: { _ in
+                DestinationCapacity(volume: root, available: 0, caseSensitive: true)
+            })
             let repeated = secondDay.runImport(scans: secondDay.scanSources(dailySource))
             precondition(repeated.skipped == 2 && repeated.copied == 0 && repeated.failed == 0)
             precondition(fm.fileExists(atPath: oldClip.path))
@@ -417,6 +480,27 @@ struct RegressionChecks {
             "CameraFileSortSwift.Settings": try JSONEncoder().encode(promptSettings),
             "CameraFileSortSwift.DefaultRoot": promptSettings.destinationRoot
         ], forName: UserDefaults.argumentDomain)
+        let cancelledState = AppState()
+        cancelledState.selectedCards = [sources[1]]
+        cancelledState.startImport()
+        cancelledState.cancelImport()
+        precondition(cancelledState.isImporting && cancelledState.isCancelling)
+        for _ in 0..<200 {
+            if !cancelledState.isImporting { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        precondition(cancelledState.importCancelled && !cancelledState.isImporting && !cancelledState.isCancelling)
+        precondition(cancelledState.overallProgress == 0 && cancelledState.importReport?.result.cancelled == true)
+        let paused = AppState()
+        paused.selectedCards = [sources[1]]
+        paused.startImport()
+        for _ in 0..<200 {
+            if paused.alert != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        precondition(paused.alert?.buttons.count == 3)
+        paused.cancelImport()
+        precondition(paused.alert == nil && paused.importCancelled && !paused.isImporting)
         let promptState = AppState()
         promptState.selectedCards = Set([sources[1]])
         promptState.startImport()
@@ -515,6 +599,6 @@ struct RegressionChecks {
             precondition(largeResult.skipped == 1 && largeResult.failed == 0)
             print("512 MiB prior-import comparison passed (measure peak memory with /usr/bin/time -l).")
         }
-        print("Passed: path containment, symlinks, missing and interrupted sources, denied writes, stale manifests, same-name progress, move commit, device management, saved default restoration, empty default, all targets, multi-card scans, regular files, sidecars, manifests, skip, keep-both, overwrite, failed overwrite preservation, legacy decoding, shared/date layout.")
+        print("Passed: capacity checks, safe cancellation, path containment, symlinks, missing and interrupted sources, denied writes, stale manifests, same-name progress, move commit, device management, saved default restoration, empty default, all targets, multi-card scans, regular files, sidecars, manifests, skip, keep-both, overwrite, failed overwrite preservation, legacy decoding, shared/date layout.")
     }
 }
