@@ -36,7 +36,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key>
   <string>com.jameswright.camerafilesort</string>
   <key>CFBundleVersion</key>
-  <string>${APP_VERSION}</string>
+  <string>212.2</string>
   <key>CFBundleShortVersionString</key>
   <string>${APP_VERSION}</string>
   <key>CFBundleExecutable</key>

@@ -94,6 +94,9 @@ struct ContentView: View {
                 datePatternDraft = newValue
             }
         }
+        .sheet(item: $appState.importReport) { report in
+            ImportReportView(report: report)
+        }
         .sheet(isPresented: $managingDevices) {
             DeviceManagementView().environmentObject(appState)
         }
@@ -174,7 +177,7 @@ private extension ContentView {
                     Text("Camera Media Importer")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(Color(red: 0.97, green: 0.95, blue: 0.91))
-                    Text((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String).map { "v\($0)" } ?? "Development")
+                    Text((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String).map { "v\($0) · USB 2" } ?? "Development")
                         .font(.caption)
                         .foregroundStyle(Color(red: 0.70, green: 0.75, blue: 0.82))
                 }
@@ -226,7 +229,16 @@ private extension ContentView {
                 Button("Manage devices…") { managingDevices = true }
                     .buttonStyle(.link)
                     .disabled(appState.isImporting || appState.isScanning)
-                Text("Applies to all selected cards and folders.")
+                if let id = appState.singleCardID {
+                    Toggle("Remember device for this card", isOn: Binding(
+                        get: { appState.settings.cardDevices?[id] == appState.settings.activeDeviceID },
+                        set: { appState.rememberDevice($0) }
+                    ))
+                    .font(.caption)
+                    .disabled(appState.isImporting || appState.isScanning)
+                    .help("Use this device whenever this card mounts, overriding automatic detection.")
+                }
+                Text(appState.detectionMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -235,12 +247,12 @@ private extension ContentView {
 
             HStack(spacing: 8) {
                 Button {
-                    appState.refreshCards()
+                    appState.refreshCards(redetect: true)
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .disabled(appState.isImporting || appState.isScanning)
-                .help("Refresh mounted sources")
+                .help("Refresh sources and detect the camera")
 
                 Button {
                     appState.chooseSource()

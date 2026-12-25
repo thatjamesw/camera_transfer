@@ -82,51 +82,67 @@ struct Importer {
         self.formatter = Locked(formatter)
     }
 
-    private var primaryExtensions: Set<String> {
-        Set((settings.photoExtensions + settings.videoExtensions).map { normalizedExtension($0) })
-    }
-
-    private var companionExtensions: Set<String> {
-        Set([
-            ".aae", ".bim", ".cpi", ".dop", ".lrf", ".lrv", ".mpl", ".pp3",
-            ".rpp", ".srt", ".thm", ".wav", ".xmp", ".xml"
-        ])
-    }
+    private static let sidecars: Set<String> = [
+        ".aae", ".bim", ".cpi", ".dop", ".lrf", ".lrv", ".mpl", ".pp3",
+        ".rpp", ".srt", ".thm", ".wav", ".xmp", ".xml"
+    ]
 
     func scanSources(_ sources: [URL]) -> [SourceScan] {
         let scanCount = sources.count
         guard scanCount > 0 else { return [] }
 
+        let photos = Set(settings.photoExtensions.map(normalizedExtension))
+        let videos = Set(settings.videoExtensions.map(normalizedExtension)).subtracting(photos)
+        let companions = Self.sidecars.subtracting(photos).subtracting(videos)
+        let extensions = photos.union(videos).union(companions)
+        let includePhotos = shouldInclude(.photo)
+        let includeVideos = shouldInclude(.video)
         let results = (0..<scanCount).map { _ in Locked<SourceScan?>(nil) }
         DispatchQueue.concurrentPerform(iterations: scanCount) { index in
             let source = sources[index]
             var scanErrors: [String] = []
-            let files = gatherFiles(in: source, extensions: settings.photoExtensions + settings.videoExtensions + Array(companionExtensions), errors: &scanErrors)
-            let photoExtensions = Set(settings.photoExtensions.map { normalizedExtension($0) })
-            let photoFiles = shouldInclude(.photo) ? files.filter { photoExtensions.contains($0.pathExtensionWithDot.lowercased()) } : []
-            let videoExtensions = Set(settings.videoExtensions.map { normalizedExtension($0) })
-            let videoFiles = shouldInclude(.video) ? files.filter { videoExtensions.contains($0.pathExtensionWithDot.lowercased()) && !photoExtensions.contains($0.pathExtensionWithDot.lowercased()) } : []
+            let files = gatherFiles(in: source, extensions: extensions, errors: &scanErrors)
+            var photoFiles: [URL] = []
+            var videoFiles: [URL] = []
+            var companionFiles: [URL] = []
+            for file in files {
+                let ext = file.pathExtensionWithDot.lowercased()
+                if includePhotos && photos.contains(ext) { photoFiles.append(file) }
+                else if includeVideos && videos.contains(ext) { videoFiles.append(file) }
+                else if companions.contains(ext) { companionFiles.append(file) }
+            }
             let scan = SourceScan(
                 source: source,
                 photoFiles: photoFiles,
                 videoFiles: videoFiles,
-                hasDuplicates: false,
                 errors: scanErrors,
-                companionFiles: files.filter { companionExtensions.contains($0.pathExtensionWithDot.lowercased()) }
+                companionFiles: companionFiles
             )
             results[index].withLock { $0 = scan }
         }
 
-        let scans = deduplicatedScans(results.compactMap { $0.withLock { $0 } })
-        return scansWithImportDuplicateFlags(scans)
+        return deduplicatedScans(results.compactMap { $0.withLock { $0 } })
     }
 
-    func transferFileCount(scans: [SourceScan]) -> Int {
+    // Count sidecars and check for a prompt in one pass over the scanned cards.
+    func importSummary(scans: [SourceScan]) -> (count: Int, needsPrompt: Bool) {
         let photoDir = destinationDir(type: .photo)
         let videoDir = destinationDir(type: .video)
-        return deduplicatedScans(scans).reduce(0) { count, scan in
-            count + buildTransferEntries(for: scan, photoDir: photoDir, videoDir: videoDir).count
+        var seen = Set<String>()
+        var count = 0
+        var needsPrompt = false
+        for scan in scans {
+            let entries = buildTransferEntries(for: scan, photoDir: photoDir, videoDir: videoDir)
+            count += entries.count
+            guard settings.duplicatePolicy == .prompt, !needsPrompt else { continue }
+            needsPrompt = entries.contains { entry in
+                let path = destinationDir(type: entry.type, fileURL: entry.dateReferenceFile, fallback: entry.fallbackDir)
+                    .appendingPathComponent(entry.file.lastPathComponent).path
+                return !seen.insert(path.lowercased()).inserted ||
+                    (try? FileManager.default.attributesOfItem(atPath: path)) != nil
+            }
         }
+        return (count, needsPrompt)
     }
 
     func runImport(scans: [SourceScan], onProgress: ((ProgressUpdate) -> Void)? = nil) -> TransferResult {
@@ -153,19 +169,13 @@ struct Importer {
         let cardEntries = importScans.map { scan in
             buildTransferEntries(for: scan, photoDir: photoDir, videoDir: videoDir)
         }
-        let totalPhoto = cardEntries.reduce(0) { count, entries in
-            count + entries.filter { $0.type == .photo }.count
-        }
-        let totalVideo = cardEntries.reduce(0) { count, entries in
-            count + entries.filter { $0.type == .video }.count
-        }
-        let totalFiles = totalPhoto + totalVideo
+        let totalFiles = cardEntries.reduce(0) { $0 + $1.count }
         if totalFiles == 0 {
             return result
         }
 
         let importState = ImportState()
-        let previousImports = previousImportCandidates(matching: Set(cardEntries.joined().map { $0.file.lastPathComponent.lowercased() }))
+        let previousImports = previousImportCandidates(for: cardEntries)
 
         for (scan, cardFiles) in zip(importScans, cardEntries) {
             let cardName = scan.source.lastPathComponent
@@ -192,8 +202,7 @@ struct Importer {
         return result
     }
 
-    private func gatherFiles(in source: URL, extensions: [String], errors: inout [String]) -> [URL] {
-        let extSet = Set(extensions.map { normalizedExtension($0) })
+    private func gatherFiles(in source: URL, extensions: Set<String>, errors: inout [String]) -> [URL] {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory),
               isDirectory.boolValue, FileManager.default.isReadableFile(atPath: source.path) else {
@@ -219,7 +228,7 @@ struct Importer {
             do {
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 if values.isRegularFile == true, values.isSymbolicLink != true,
-                   extSet.contains(url.pathExtensionWithDot.lowercased()) {
+                   extensions.contains(url.pathExtensionWithDot.lowercased()) {
                     files.append(url)
                 }
             } catch {
@@ -242,7 +251,6 @@ struct Importer {
                 source: scan.source,
                 photoFiles: photoFiles,
                 videoFiles: videoFiles,
-                hasDuplicates: scan.hasDuplicates,
                 errors: scan.errors,
                 companionFiles: scan.companionFiles
             )
@@ -264,72 +272,37 @@ struct Importer {
         return "path:\(path)"
     }
 
-    private func scansWithImportDuplicateFlags(_ scans: [SourceScan]) -> [SourceScan] {
-        var seenTargets = Set<String>()
+    private struct CompanionKey: Hashable {
+        let directory: URL
+        let stem: String
 
-        return scans.map { scan in
-            var hasDuplicates = scan.hasDuplicates
-            for entry in buildTransferEntries(
-                for: scan,
-                photoDir: destinationDir(type: .photo),
-                videoDir: destinationDir(type: .video)
-            ) {
-                let target = destinationDir(type: entry.type, fileURL: entry.dateReferenceFile, fallback: entry.fallbackDir)
-                    .appendingPathComponent(entry.file.lastPathComponent)
-                if (try? FileManager.default.attributesOfItem(atPath: target.path)) != nil || !seenTargets.insert(target.path.lowercased()).inserted {
-                    hasDuplicates = true
-                }
-            }
-            return SourceScan(
-                source: scan.source,
-                photoFiles: scan.photoFiles,
-                videoFiles: scan.videoFiles,
-                hasDuplicates: hasDuplicates,
-                errors: scan.errors,
-                companionFiles: scan.companionFiles
-            )
+        init(_ file: URL) {
+            directory = file.deletingLastPathComponent()
+            stem = file.deletingPathExtension().lastPathComponent.lowercased()
         }
     }
 
     private func buildTransferEntries(for scan: SourceScan, photoDir: URL, videoDir: URL) -> [TransferEntry] {
+        // Share one index across photos and videos. RAW/JPEG pairs can share a sidecar.
+        let companions = Dictionary(grouping: scan.companionFiles, by: CompanionKey.init)
         var entries: [TransferEntry] = []
-        if shouldInclude(.photo) {
-            entries.append(contentsOf: transferEntries(for: scan.photoFiles, fallbackDir: photoDir, type: .photo, availableCompanions: scan.companionFiles))
-        }
-        if shouldInclude(.video) {
-            entries.append(contentsOf: transferEntries(for: scan.videoFiles, fallbackDir: videoDir, type: .video, availableCompanions: scan.companionFiles))
-        }
-        return deduplicatedTransferEntries(entries)
-    }
-
-    private func transferEntries(for files: [URL], fallbackDir: URL, type: MediaType, availableCompanions: [URL]?) -> [TransferEntry] {
-        var companionsByDirectory: [URL: [String: [URL]]] = [:]
-        let primaryExtensions = primaryExtensions
-        let companionExtensions = companionExtensions
-        let scannedByDirectory = availableCompanions.map { Dictionary(grouping: $0, by: { $0.deletingLastPathComponent() }) }
-        for directory in Set(files.map { $0.deletingLastPathComponent() }) {
-            let siblings = scannedByDirectory.map { $0[directory] ?? [] } ?? (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])) ?? []
-            let companions = siblings.filter {
-                let values = try? $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                let ext = normalizedExtension($0.pathExtensionWithDot)
-                return values?.isRegularFile == true && values?.isSymbolicLink != true && companionExtensions.contains(ext) && !primaryExtensions.contains(ext)
-            }
-            companionsByDirectory[directory] = Dictionary(grouping: companions, by: { $0.deletingPathExtension().lastPathComponent.lowercased() })
-        }
-        return files.flatMap { file in
-            let primary = TransferEntry(file: file, dateReferenceFile: file, fallbackDir: fallbackDir, type: type)
-            let companions = (companionsByDirectory[file.deletingLastPathComponent()]?[file.deletingPathExtension().lastPathComponent.lowercased()] ?? []).sorted { $0.path < $1.path }.map { companion in
-                TransferEntry(file: companion, dateReferenceFile: file, fallbackDir: fallbackDir, type: type)
-            }
-            return [primary] + companions
-        }
-    }
-
-    private func deduplicatedTransferEntries(_ entries: [TransferEntry]) -> [TransferEntry] {
         var seen = Set<String>()
-        return entries.filter { entry in
-            seen.insert(mediaIdentity(for: entry.file)).inserted
+        func append(_ files: [URL], type: MediaType, directory: URL) {
+            func add(_ file: URL, reference: URL) {
+                guard seen.insert(mediaIdentity(for: file)).inserted else { return }
+                entries.append(TransferEntry(file: file, dateReferenceFile: reference, fallbackDir: directory, type: type))
+            }
+            for file in files {
+                add(file, reference: file)
+                guard !companions.isEmpty, let siblings = companions[CompanionKey(file)] else { continue }
+                for companion in siblings.sorted(by: { $0.path < $1.path }) {
+                    add(companion, reference: file)
+                }
+            }
         }
+        if shouldInclude(.photo) { append(scan.photoFiles, type: .photo, directory: photoDir) }
+        if shouldInclude(.video) { append(scan.videoFiles, type: .video, directory: videoDir) }
+        return entries
     }
 
     private func processEntries(
@@ -359,15 +332,16 @@ struct Importer {
                 let proposedTarget = actualDestDir.appendingPathComponent(entry.file.lastPathComponent)
                 // Same-day collisions still use the user's duplicate policy. A verified
                 // copy in another date folder needs no additional import (or source deletion).
-                if !FileManager.default.fileExists(atPath: proposedTarget.path),
-                   (previousImports[entry.file.lastPathComponent.lowercased()] ?? []).contains(where: {
+                if let candidates = previousImports[entry.file.lastPathComponent.lowercased()],
+                   !FileManager.default.fileExists(atPath: proposedTarget.path),
+                   candidates.contains(where: {
                        $0.deletingLastPathComponent() != actualDestDir && identicalContents(entry.file, $0)
                    }) {
                     state.recordPreviouslyImported()
                     onProgress?(state.markCompleted(cardName: cardName, fileName: entry.file.lastPathComponent, cardTotal: entries.count, totalFiles: totalFiles))
                     return
                 }
-                let target = keepBoth.0[entry.file] ?? actualDestDir.appendingPathComponent(entry.file.lastPathComponent)
+                let target = keepBoth.0[entry.file] ?? proposedTarget
                 let resolution = state.resolveDestination(
                     proposedTarget: target,
                     duplicatePolicy: settings.duplicatePolicy
@@ -392,8 +366,9 @@ struct Importer {
 
     }
 
-    private func previousImportCandidates(matching filenames: Set<String>) -> [String: [URL]] {
+    private func previousImportCandidates(for cards: [[TransferEntry]]) -> [String: [URL]] {
         guard settings.dateSource == .importDate else { return [:] }
+        let filenames = Set(cards.joined().lazy.map { $0.file.lastPathComponent.lowercased() })
         let fm = FileManager.default
         var candidates: [String: [URL]] = [:]
         let folders = Set([destinationFolderName(for: .photo), destinationFolderName(for: .video)])
@@ -603,6 +578,8 @@ struct Importer {
     }
 
     private func destinationDir(type: MediaType, fileURL: URL?, fallback: URL? = nil) -> URL {
+        // The per-type directory already includes the import date, if enabled.
+        if settings.dateSource != .fileDate, let fallback { return fallback }
         let root = settings.targetRoot
         let folderName = destinationFolderName(for: type)
         if settings.dateSource == .none {
@@ -894,9 +871,8 @@ struct SourceScan {
     let source: URL
     let photoFiles: [URL]
     let videoFiles: [URL]
-    let hasDuplicates: Bool
     var errors: [String] = []
-    var companionFiles: [URL]? = nil
+    let companionFiles: [URL]
 }
 
 struct ProgressUpdate {

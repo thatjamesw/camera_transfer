@@ -1,8 +1,79 @@
+import ImageIO
 import Foundation
 
 @main
 struct RegressionChecks {
+    static func checkDetection(_ root: URL) throws {
+        var settings = AppSettings.default
+        let card = root.appendingPathComponent("UNTITLED")
+        let folder = card.appendingPathComponent("DCIM/100MSDCF")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("DSC001.JPG")
+        let output = CGImageDestinationCreateWithURL(file as CFURL, "public.jpeg" as CFString, 1, nil)!
+        let context = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        let metadata = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFModel: "ILCE-1M2"]]
+        CGImageDestinationAddImage(output, context.makeImage()!, metadata as CFDictionary)
+        precondition(CGImageDestinationFinalize(output))
+        let sony = CameraIdentity.read(card, settings: settings)
+        let sonyID = ImportTarget.sonyA1II.rawValue
+        precondition(sony.match(in: settings) == sonyID)
+        precondition(settings.renameDevice(sonyID, to: "Main camera") == nil)
+        precondition(sony.match(in: settings) == sonyID)
+        for (model, target) in [("FC8485", ImportTarget.djiAvata2), ("DJI FC9313", .djiMini5Pro),
+                                ("Osmo Pocket 4 Pro", .djiPocket4Pro)] {
+            precondition(CameraIdentity(volumeID: nil, models: [model]).match(in: settings) == target.rawValue)
+        }
+        let other = root.appendingPathComponent("other")
+        let generic = CameraIdentity(volumeID: "card2", models: ["DJI", "NO NAME"])
+        precondition(generic.match(in: settings) == nil)
+        // The second slot reports a generic disk model and no photos. Both
+        // USB product names must resolve even with a different saved profile.
+        settings.activeDeviceID = ImportTarget.djiMini5Pro.rawValue
+        let usb = CameraIdentity(volumeID: "slot2", models: ["ILCE-1M2"])
+        let slots = [card: sony, other: usb]
+        precondition(CameraIdentity.selection(for: [card, other], identities: slots, settings: settings) == sonyID)
+        let drone = CameraIdentity(volumeID: nil, models: ["DJI Mini 5 Pro"])
+        precondition(CameraIdentity.selection(for: [card, other], identities: [card: sony, other: drone], settings: settings) == nil)
+        let cards = [card: sony, other: generic]
+        func selection() -> String? {
+            CameraIdentity.selection(for: [card, other], identities: cards, settings: settings)
+        }
+        precondition(selection() == nil)
+        settings.cardDevices = ["card2": sonyID]
+        precondition(selection() == sonyID)
+        settings.cardDevices = ["card2": ImportTarget.djiAvata2.rawValue]
+        precondition(selection() == nil)
+        settings.removeDevice(sonyID)
+        precondition(sony.match(in: settings) == nil)
+    }
+
     @MainActor static func main() async throws {
+        if CommandLine.arguments.contains("--sony-dual-slot") {
+            // Optional read-only hardware test. Do not run any import on the camera.
+            var settings = AppSettings.default
+            settings.activeDeviceID = ImportTarget.djiMini5Pro.rawValue
+            UserDefaults.standard.setVolatileDomain([
+                "CameraFileSortSwift.Settings": try JSONEncoder().encode(settings)
+            ], forName: UserDefaults.argumentDomain)
+            let state = AppState()
+            for _ in 0..<200 {
+                if state.selectedCards.count == 2 { break }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            let selected = state.selectedCards
+            precondition(selected.count == 2 && state.settings.activeDeviceID == ImportTarget.sonyA1II.rawValue)
+            state.settings.activeDeviceID = ImportTarget.djiMini5Pro.rawValue
+            state.scanMediaCounts()
+            for _ in 0..<600 {
+                if !state.isScanning { break }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            precondition(!state.isScanning && state.alert == nil && selected == state.selectedCards)
+            precondition(state.settings.activeDeviceID == ImportTarget.sonyA1II.rawValue)
+            print("Dual-slot launch and Scan Media passed.", state.detectionMessage, state.lastScanSummary)
+            return
+        }
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -13,6 +84,7 @@ struct RegressionChecks {
             try Data(text.utf8).write(to: url)
             return url
         }
+        try checkDetection(root)
         var settings = AppSettings.default
         settings.destinationRoot = root.appendingPathComponent("kuva/import").path
         settings.ejectAfter = false
@@ -29,7 +101,7 @@ struct RegressionChecks {
             let scans = importer.scanSources(sources)
             precondition(scans.count == 2, "Both card results must survive")
             precondition(scans.reduce(0) { $0 + $1.photoFiles.count } == 1)
-            precondition(importer.transferFileCount(scans: scans) == 3)
+            precondition(importer.importSummary(scans: scans) == (3, false))
             let result = importer.runImport(scans: scans)
             precondition(result.copied == 3 && result.failed == 0, String(describing: result))
             precondition(fm.fileExists(atPath: settings.targetRoot.appendingPathComponent("photo/A.JPG").path))
@@ -190,6 +262,16 @@ struct RegressionChecks {
         // Separate sources sharing a display name must each finish at 100%.
         _ = try write("one/CARD/ONE.JPG", "one")
         _ = try write("two/CARD/TWO.JPG", "two")
+        var promptCheck = settings
+        promptCheck.destinationRoot = root.appendingPathComponent("prompt-check").path
+        promptCheck.duplicatePolicy = .prompt
+        let checker = Importer(settings: promptCheck)
+        let firstCard = try write("first/FRAME.JPG", "first").deletingLastPathComponent()
+        let secondCard = try write("second/frame.JPG", "second").deletingLastPathComponent()
+        _ = try write("first/frame.XMP", "metadata")
+        _ = try write("second/OTHER.XMP", "unrelated")
+        precondition(checker.importSummary(scans: checker.scanSources([firstCard])) == (2, false))
+        precondition(checker.importSummary(scans: checker.scanSources([firstCard, secondCard])) == (3, true))
         let sameNames = ["one/CARD", "two/CARD"].map { root.appendingPathComponent($0) }
         var progress: [Double] = []
         let scan = auditImporter.scanSources(sameNames)
@@ -351,7 +433,15 @@ struct RegressionChecks {
         precondition(promptState.processedCount == promptState.totalCount)
         let completedReport = promptState.lastImportReport
         precondition(completedReport?.contains("Destination: ") == true)
-        promptState.alert = nil
+        guard let completion = promptState.importReport else { preconditionFailure("Missing completion report") }
+        precondition(completion.destination == promptSettings.targetRoot)
+        precondition(completion.title == "All files skipped" && completion.result.skipped == 1)
+        precondition(completion.verb == "Copied" && !completion.hasIssues)
+        let ejectIssue = ImportReport(device: completion.device, destination: completion.destination, action: .move,
+                                      duration: .seconds(2), result: TransferResult(copied: 4, ejectFailures: ["Busy"]))
+        precondition(ejectIssue.hasIssues && ejectIssue.verb == "Moved" && ejectIssue.title.contains("eject"))
+
+        promptState.importReport = nil
         precondition(promptState.lastImportReport == completedReport, "Dismissing completion must retain the report")
 
         let reportFailures = (1...10).map { "/card/failed-\($0).ARW -> /output/failed-\($0).ARW: denied" }
@@ -391,6 +481,9 @@ struct RegressionChecks {
             let scanStart = Date()
             let scans = benchmark.scanSources([benchmarkSource])
             let scanSeconds = Date().timeIntervalSince(scanStart)
+            let summary = benchmark.importSummary(scans: scans)
+            precondition(summary == (2050, false))
+            print(String(format: "Scan including import preparation: %.3fs", Date().timeIntervalSince(scanStart)))
             let copyStart = Date()
             let copied = benchmark.runImport(scans: scans)
             let copySeconds = Date().timeIntervalSince(copyStart)

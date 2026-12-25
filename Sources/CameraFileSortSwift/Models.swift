@@ -99,6 +99,7 @@ struct ImportDevice: Codable, Identifiable, Equatable {
 
 struct AppSettings: Codable {
     var devices: [ImportDevice]? = nil
+    var cardDevices: [String: String]? = nil
     var selectedDeviceID: String? = nil
 
     var availableDevices: [ImportDevice] { devices ?? ImportDevice.defaults }
@@ -270,5 +271,23 @@ struct TransferResult {
             sections.append("Eject issues:\n" + ejectFailures.joined(separator: "\n"))
         }
         return sections.joined(separator: "\n\n")
+    }
+}
+
+struct ImportReport: Identifiable {
+    let id = UUID()
+    let device: String
+    let destination: URL
+    let action: TransferAction
+    let duration: Duration
+    let result: TransferResult
+
+    var hasIssues: Bool { result.failed > 0 || !result.ejectFailures.isEmpty }
+    var verb: String { action == .move ? "Moved" : "Copied" }
+    var title: String {
+        if result.failed > 0 { return result.copied == 0 && result.skipped == 0 ? "Import failed" : "Import finished with errors" }
+        if !result.ejectFailures.isEmpty { return "Import complete with eject issues" }
+        if result.copied == 0 && result.skipped > 0 { return "All files skipped" }
+        return "Import complete"
     }
 }

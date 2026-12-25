@@ -44,7 +44,8 @@ The default window opens at a fitted native size so the controls are visible wit
 1. Connect one or more SD cards, camera volumes, or external drives.
 2. Optionally use `Choose Source…` to add a manual source folder or drive.
 3. Select the sources to import from.
-4. Choose the device in Sources: Sony A1 II, DJI Avata 2, DJI Mini 5 Pro, DJI Pocket 4 Pro, or Misc.
+4. Check the device in Sources. When macOS mounts a camera or card, the app checks the USB product name associated with each mounted volume. Both slots of a connected camera can match even when one has no photos. For unknown USB devices it checks the disk model, volume name and a small sample of photos in DCIM. Refresh and Scan Media both retry detection. Scan Media keeps the selected sources and switches the profile if all selected sources match. To use a different profile, choose it after scanning. For the Sony A1 II, use USB Mass Storage mode. The app selects a device only when all selected sources match the same profile. Otherwise it keeps the current choice. Check it before importing, especially for cards reused across cameras.
+   - For video-only or unidentified cards, select just one card, choose the device and enable **Remember device for this card**. This overrides detection until unchecked. The option needs a volume UUID and may need setting again after formatting.
 5. Choose your import folder once, such as `/Volumes/kuva/import`. It is remembered automatically. Use `Change…` to choose a different folder.
 6. Review the output. Expand `Import options` to adjust organization, dates, media, duplicate policy, or eject behavior.
 7. Optionally scan media to preview counts.
