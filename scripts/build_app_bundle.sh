@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="Camera Media Importer"
-APP_VERSION="2.1.2"
+APP_VERSION="2.2.0"
 LEGACY_APP_NAME="Camera Media Transfer Wizard"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/.build/release"
@@ -36,7 +36,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key>
   <string>com.jameswright.camerafilesort</string>
   <key>CFBundleVersion</key>
-  <string>212.2</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleShortVersionString</key>
   <string>${APP_VERSION}</string>
   <key>CFBundleExecutable</key>

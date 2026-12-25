@@ -87,29 +87,43 @@ struct Importer {
         ".rpp", ".srt", ".thm", ".wav", ".xmp", ".xml"
     ]
 
+    func mediaCounts(_ sources: [URL]) -> (photos: Int, videos: Int, errors: [String]) {
+        let scans = scanSources(sources, countsOnly: true)
+        return (scans.reduce(0) { $0 + $1.photoFiles.count },
+                scans.reduce(0) { $0 + $1.videoFiles.count },
+                scans.flatMap(\.errors))
+    }
+
     func scanSources(_ sources: [URL]) -> [SourceScan] {
+        scanSources(sources, countsOnly: false)
+    }
+
+    private func scanSources(_ sources: [URL], countsOnly: Bool) -> [SourceScan] {
         let scanCount = sources.count
         guard scanCount > 0 else { return [] }
 
         let photos = Set(settings.photoExtensions.map(normalizedExtension))
         let videos = Set(settings.videoExtensions.map(normalizedExtension)).subtracting(photos)
         let companions = Self.sidecars.subtracting(photos).subtracting(videos)
-        let extensions = photos.union(videos).union(companions)
         let includePhotos = shouldInclude(.photo)
         let includeVideos = shouldInclude(.video)
         let results = (0..<scanCount).map { _ in Locked<SourceScan?>(nil) }
         DispatchQueue.concurrentPerform(iterations: scanCount) { index in
             let source = sources[index]
             var scanErrors: [String] = []
-            let files = gatherFiles(in: source, extensions: extensions, errors: &scanErrors)
             var photoFiles: [URL] = []
             var videoFiles: [URL] = []
             var companionFiles: [URL] = []
-            for file in files {
+            enumerateFiles(in: source, includeDates: !countsOnly && settings.dateSource == .fileDate, errors: &scanErrors) { file in
                 let ext = file.pathExtensionWithDot.lowercased()
                 if includePhotos && photos.contains(ext) { photoFiles.append(file) }
                 else if includeVideos && videos.contains(ext) { videoFiles.append(file) }
-                else if companions.contains(ext) { companionFiles.append(file) }
+                else if !countsOnly && companions.contains(ext) { companionFiles.append(file) }
+            }
+            // Only transfers need stable ordering. Sidecars are sorted within their group.
+            if !countsOnly {
+                photoFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+                videoFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             }
             let scan = SourceScan(
                 source: source,
@@ -202,17 +216,19 @@ struct Importer {
         return result
     }
 
-    private func gatherFiles(in source: URL, extensions: Set<String>, errors: inout [String]) -> [URL] {
+    private func enumerateFiles(in source: URL, includeDates: Bool, errors: inout [String], visit: (URL) -> Void) {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory),
               isDirectory.boolValue, FileManager.default.isReadableFile(atPath: source.path) else {
             errors.append("Cannot read source: " + source.path)
-            return []
+            return
         }
+        var keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey]
+        if includeDates { keys += [.creationDateKey, .contentModificationDateKey] }
         let failures = Locked<[String]>([])
         guard let enumerator = FileManager.default.enumerator(
             at: source.resolvingSymlinksInPath(),
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .creationDateKey, .contentModificationDateKey],
+            includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles],
             errorHandler: { url, error in
                 failures.withLock { $0.append(url.path + ": " + error.localizedDescription) }
@@ -220,23 +236,20 @@ struct Importer {
             }
         ) else {
             errors.append("Cannot enumerate source: " + source.path)
-            return []
+            return
         }
 
-        var files: [URL] = []
         for case let url as URL in enumerator {
             do {
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                if values.isRegularFile == true, values.isSymbolicLink != true,
-                   extensions.contains(url.pathExtensionWithDot.lowercased()) {
-                    files.append(url)
+                if values.isRegularFile == true, values.isSymbolicLink != true {
+                    visit(url)
                 }
             } catch {
                 errors.append(url.path + ": " + error.localizedDescription)
             }
         }
         errors.append(contentsOf: failures.withLock { $0 })
-        return files.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
     private func deduplicatedScans(_ scans: [SourceScan]) -> [SourceScan] {

@@ -233,14 +233,11 @@ final class AppState: ObservableObject {
         let generation = sourceRefreshGeneration
         DispatchQueue.global(qos: .userInitiated).async {
             let importer = Importer(settings: settings)
-            let scans = importer.scanSources(sources)
-            let photoCount = scans.reduce(0) { $0 + $1.photoFiles.count }
-            let videoCount = scans.reduce(0) { $0 + $1.videoFiles.count }
+            let (photoCount, videoCount, errors) = importer.mediaCounts(sources)
             let refreshed = Dictionary(uniqueKeysWithValues: mountedSources.map {
                 ($0, CameraIdentity.read($0, settings: settings))
             })
             let summary = "Photos: \(photoCount)  Videos: \(videoCount)"
-            let errors = scans.flatMap(\.errors)
             DispatchQueue.main.async {
                 self.isScanning = false
                 if generation == self.sourceRefreshGeneration {

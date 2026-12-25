@@ -98,6 +98,8 @@ struct RegressionChecks {
         for target in ImportTarget.allCases {
             settings.selectedTarget = target
             let importer = Importer(settings: settings)
+            let counts = importer.mediaCounts(sources + [sources[0]])
+            precondition(counts.photos == 1 && counts.videos == 1 && counts.errors.isEmpty)
             let scans = importer.scanSources(sources)
             precondition(scans.count == 2, "Both card results must survive")
             precondition(scans.reduce(0) { $0 + $1.photoFiles.count } == 1)
@@ -221,6 +223,7 @@ struct RegressionChecks {
         let missing = auditImporter.scanSources([root.appendingPathComponent("missing-card")])
         precondition(missing.flatMap(\.errors).count == 1)
         precondition(auditImporter.runImport(scans: missing).failed == 1)
+        precondition(!auditImporter.mediaCounts([root.appendingPathComponent("missing-card")]).errors.isEmpty)
 
         // Custom paths cannot escape the device root.
         audit.destinationMode = .custom
@@ -489,6 +492,11 @@ struct RegressionChecks {
             let copySeconds = Date().timeIntervalSince(copyStart)
             precondition(copied.copied == 2050 && copied.failed == 0)
             print(String(format: "Synthetic APFS benchmark: 2,050 files (1,000 photos, 1,000 sidecars, 50 videos); scan %.3fs; copy %.3fs.", scanSeconds, copySeconds))
+
+            let countStart = Date()
+            let counts = benchmark.mediaCounts([benchmarkSource])
+            precondition(counts.photos == 1000 && counts.videos == 50 && counts.errors.isEmpty)
+            print(String(format: "Count-only scan: %.3fs", Date().timeIntervalSince(countStart)))
 
             // Exercise many comparison chunks without allocating the fixture in RAM.
             let largeSource = root.appendingPathComponent("large-card")

@@ -2,6 +2,12 @@
 
 Native macOS SwiftUI app for importing camera cards and other removable media into organized destination folders.
 
+## New in 2.2.0
+
+- Mounting a camera can select the matching profile for both card slots. Scan Media retries detection and leaves the source selection intact.
+- The completion dialog shows transfer totals, elapsed time, issues and a shortcut to the device folder. Last import report keeps the full text available for copying.
+- Media counts skip transfer planning, sidecar collection and sorting. Imports keep deterministic file order and duplicate checks.
+
 ## What It Does
 
 - Detects mounted removable volumes under `/Volumes` using common camera roots like `DCIM`, `PRIVATE`, `AVCHD`, `MP_ROOT`, `M4ROOT`, `XDROOT`, `CLIP`, and `CONTENTS`.
@@ -94,7 +100,7 @@ Verify a built app and ZIP, optionally checking the intended release tag:
 
 ```bash
 python3 scripts/verify_app_bundle.py
-python3 scripts/verify_app_bundle.py v2.1.2
+python3 scripts/verify_app_bundle.py v2.2.0
 python3 -m unittest discover -s Tests -p 'test_*.py'
 ```
 
