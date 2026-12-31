@@ -2,6 +2,11 @@
 
 Native macOS SwiftUI app for importing camera cards and other removable media into organized destination folders.
 
+## New in 2.3.0
+
+- The destination preview and importer now share folder naming rules. Each photo or video and its sidecars use the same planned directory throughout space checks, duplicate handling and transfer.
+- The app separates import planning, file operations and the user interface. Existing settings and the live transfer readout carry over from 2.2.1.
+
 ## New in 2.2.1
 
 - During import, the Run panel shows average MB/s, bytes transferred out of the current total, and estimated time remaining below Overall. Both bars advance during large copies. Speed and time estimates start after one second of copying. Skipped files reduce the total. Speed measures logical bytes, so local clones and caching can inflate it.
@@ -111,7 +116,7 @@ Verify a built app and ZIP, optionally checking the intended release tag:
 
 ```bash
 python3 scripts/verify_app_bundle.py
-python3 scripts/verify_app_bundle.py v2.2.1
+python3 scripts/verify_app_bundle.py v2.3.0
 python3 -m unittest discover -s Tests -p 'test_*.py'
 ```
 
