@@ -73,12 +73,12 @@ struct Importer {
     private let formatter: Locked<DateFormatter>
 
     private let cancellation: Progress
-    private let stageCopy: (URL, URL) throws -> Void
+    private let stageCopy: (URL, URL, @escaping (Int64) -> Void) throws -> Void
     private let capacity: (URL) throws -> DestinationCapacity
 
     init(settings: AppSettings, importDate: Date = Date(),
          cancellation: Progress = Progress(totalUnitCount: 1),
-         stageCopy: @escaping (URL, URL) throws -> Void = FileManager.default.copyItem(at:to:),
+         stageCopy: @escaping (URL, URL, @escaping (Int64) -> Void) throws -> Void = { try Importer.copyWithProgress($0, to: $1, onBytes: $2) },
          capacity: @escaping (URL) throws -> DestinationCapacity = DestinationCapacity.read) {
         self.cancellation = cancellation
         self.capacity = capacity
@@ -203,7 +203,6 @@ struct Importer {
             return result
         }
 
-        let importState = ImportState()
         let previousImports = previousImportCandidates(for: cardEntries)
 
         do {
@@ -217,6 +216,8 @@ struct Importer {
                                   preflightError: "Could not verify the transfer size or destination.")
         }
 
+        // Preflight has verified that every entry has a size.
+        let importState = ImportState(totalBytes: cardEntries.joined().reduce(0) { $0 + Int64($1.size ?? 0) })
         for (scan, cardFiles) in zip(importScans, cardEntries) {
             if cancellation.isCancelled { break }
             let cardName = scan.source.lastPathComponent
@@ -334,7 +335,7 @@ struct Importer {
         func append(_ files: [URL], type: MediaType, directory: URL) {
             func add(_ file: URL, reference: URL) {
                 guard seen.insert(mediaIdentity(for: file)).inserted else { return }
-                entries.append(TransferEntry(file: file, dateReferenceFile: reference, fallbackDir: directory, type: type))
+                entries.append(TransferEntry(file: file, size: try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, dateReferenceFile: reference, fallbackDir: directory, type: type))
             }
             for file in files {
                 if cancellation.isCancelled { break }
@@ -373,7 +374,7 @@ struct Importer {
                     }
                     if alreadyImported(entry.file, target: target, previousImports: previousImports) { continue }
                 }
-                guard let size = try? entry.file.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+                guard let size = entry.size else {
                     throw importError("Cannot determine the size of " + entry.file.path)
                 }
                 budget.reserve(bytes: Int64(size), on: disk, skipTarget: skipTarget)
@@ -409,6 +410,7 @@ struct Importer {
         for entry in entries {
             if cancellation.isCancelled { break }
             autoreleasepool {
+                state.beginFile(size: Int64(entry.size ?? 0))
                 let startedProgress = state.markStarted(
                     cardName: cardName,
                     fileName: entry.file.lastPathComponent,
@@ -424,7 +426,8 @@ struct Importer {
                 // copy in another date folder needs no additional import (or source deletion).
                 if alreadyImported(entry.file, target: proposedTarget, previousImports: previousImports) {
                     state.recordPreviouslyImported()
-                    onProgress?(state.markCompleted(cardName: cardName, fileName: entry.file.lastPathComponent, cardTotal: entries.count, totalFiles: totalFiles))
+                    let progress = state.markCompleted(cardName: cardName, fileName: entry.file.lastPathComponent, cardTotal: entries.count, totalFiles: totalFiles)
+                    onProgress?(progress)
                     return
                 }
                 if cancellation.isCancelled { return }
@@ -439,7 +442,11 @@ struct Importer {
                     let progress = state.markCompleted(cardName: cardName, fileName: entry.file.lastPathComponent, cardTotal: entries.count, totalFiles: totalFiles)
                     onProgress?(progress)
                 case .transfer(let finalTarget):
-                    let outcome = moveOrCopy(entry.file, to: finalTarget)
+                    let outcome = moveOrCopy(entry.file, to: finalTarget) { bytes in
+                        state.updateCopiedBytes(bytes)
+                        onProgress?(state.markStarted(cardName: cardName, fileName: entry.file.lastPathComponent,
+                                                      cardTotal: entries.count, totalFiles: totalFiles))
+                    }
                     if case .cancelled = outcome { return }
                     state.finishTransfer(
                         source: entry.file,
@@ -554,7 +561,7 @@ struct Importer {
         return (targets, duplicateCount)
     }
 
-    private func moveOrCopy(_ file: URL, to target: URL) -> TransferOutcome {
+    private func moveOrCopy(_ file: URL, to target: URL, onBytes: @escaping (Int64) -> Void) -> TransferOutcome {
         do {
             try validateOutput(target)
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -568,19 +575,19 @@ struct Importer {
             coordinator.coordinate(writingItemAt: file, options: .forDeleting,
                                    writingItemAt: target, options: writingOptions,
                                    error: &coordinationError) { source, destination in
-                outcome = transferCoordinated(source, to: destination)
+                outcome = transferCoordinated(source, to: destination, onBytes: onBytes)
             }
         } else {
             coordinator.coordinate(readingItemAt: file, options: [],
                                    writingItemAt: target, options: writingOptions,
                                    error: &coordinationError) { source, destination in
-                outcome = transferCoordinated(source, to: destination)
+                outcome = transferCoordinated(source, to: destination, onBytes: onBytes)
             }
         }
         return coordinationError.map { .failure($0.localizedDescription) } ?? outcome
     }
 
-    private func transferCoordinated(_ file: URL, to target: URL) -> TransferOutcome {
+    private func transferCoordinated(_ file: URL, to target: URL, onBytes: @escaping (Int64) -> Void) -> TransferOutcome {
         let fm = FileManager.default
         let staging = target.deletingLastPathComponent().appendingPathComponent(".camera-transfer-" + UUID().uuidString)
         defer { try? fm.removeItem(at: staging) }
@@ -596,7 +603,7 @@ struct Importer {
             }
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             if cancellation.isCancelled { return .cancelled }
-            try stageCopy(file, staging)
+            try stageCopy(file, staging, onBytes)
             let copiedAttributes = try fm.attributesOfItem(atPath: staging.path)
             let currentAttributes = try fm.attributesOfItem(atPath: file.path)
             guard attributes[.size] as? NSNumber == copiedAttributes[.size] as? NSNumber,
@@ -618,6 +625,39 @@ struct Importer {
         } catch {
             return .failure(error.localizedDescription)
         }
+    }
+
+    static func copyWithProgress(_ source: URL, to destination: URL, allowClone: Bool = true,
+                                 onBytes: @escaping (Int64) -> Void) throws {
+        guard let state = copyfile_state_alloc() else { throw POSIXError(.ENOMEM) }
+        defer { copyfile_state_free(state) }
+        let observer = CopyProgressObserver(onBytes)
+        let callback: copyfile_callback_t = { what, stage, state, _, _, context in
+            if stage == COPYFILE_ERR { return COPYFILE_QUIT }
+            guard what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS,
+                  let state, let context else { return COPYFILE_CONTINUE }
+            var bytes: off_t = 0
+            if copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &bytes) == 0 {
+                Unmanaged<CopyProgressObserver>.fromOpaque(context).takeUnretainedValue().update(Int64(bytes))
+            }
+            return COPYFILE_CONTINUE
+        }
+        let context = Unmanaged.passUnretained(observer).toOpaque()
+        guard copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(callback, to: UnsafeRawPointer.self)) == 0,
+              copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), context) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        onBytes(0)
+        let status = withExtendedLifetime(observer) {
+            source.withUnsafeFileSystemRepresentation { sourcePath in
+                destination.withUnsafeFileSystemRepresentation { destinationPath in
+                    copyfile(sourcePath, destinationPath, state, copyfile_flags_t(COPYFILE_ALL | (allowClone ? COPYFILE_CLONE : 0) | COPYFILE_EXCL | COPYFILE_NOFOLLOW))
+                }
+            }
+        }
+        guard status == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // A successful APFS clone has no data callbacks but completes the logical bytes.
+        onBytes(fileSize(destination))
     }
 
     private func importError(_ message: String) -> NSError {
@@ -975,6 +1015,54 @@ struct ProgressUpdate {
     let cardProgress: Double
     let overallProgress: Double
     let overallIndex: Int
+    let transfer: TransferProgress
+}
+
+struct TransferProgress {
+    var copiedBytes: Int64 = 0
+    var totalBytes: Int64 = 0
+    var remainingBytes: Int64 = 0
+    var elapsed: TimeInterval = 0
+    var isCopying = false
+
+    var bytesPerSecond: Double? {
+        guard elapsed >= 1, copiedBytes > 0 else { return nil }
+        return Double(copiedBytes) / elapsed
+    }
+
+    var estimatedSecondsRemaining: TimeInterval? {
+        guard remainingBytes > 0, let rate = bytesPerSecond else { return nil }
+        return Double(remainingBytes) / rate
+    }
+
+    var bytesText: String {
+        let copied = ByteCountFormatter.string(fromByteCount: copiedBytes, countStyle: .decimal)
+        let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .decimal)
+        return "\(copied) of \(total) transferred"
+    }
+
+    var speedText: String {
+        guard let rate = bytesPerSecond else { return "Measuring speed…" }
+        return String(format: "%.1f MB/s", rate / 1_000_000)
+    }
+
+    var remainingText: String {
+        if totalBytes > 0 && remainingBytes == 0 { return "Finishing…" }
+        guard let seconds = estimatedSecondsRemaining else { return isCopying ? "Estimating time…" : "Checking files…" }
+        let minutes = Int(ceil(min(seconds, Double(Int.max / 2)) / 60))
+        if seconds < 60 { return "About \(Int(ceil(seconds))) sec remaining" }
+        if minutes < 60 { return "About \(minutes) min remaining" }
+        return "About \(minutes / 60) hr \(minutes % 60) min remaining"
+    }
+}
+
+private final class CopyProgressObserver {
+    let update: (Int64) -> Void
+    init(_ update: @escaping (Int64) -> Void) { self.update = update }
+}
+
+private func fileSize(_ file: URL) -> Int64 {
+    (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0
 }
 
 enum MediaType: String {
@@ -992,6 +1080,7 @@ private extension URL {
 
 private struct TransferEntry {
     let file: URL
+    let size: Int?
     let dateReferenceFile: URL
     let fallbackDir: URL
     let type: MediaType
@@ -1012,6 +1101,28 @@ private enum TransferOutcome {
 private final class ImportState {
     private var result = TransferResult()
     private var overallCompleted = 0
+    private let totalBytes: Int64
+    private var handledBytes: Int64 = 0
+    private var copiedBytes: Int64 = 0
+    private var currentBytes: Int64 = 0
+    private var currentSize: Int64 = 0
+    private var isCopying = false
+    private var startedAt: TimeInterval?
+
+    init(totalBytes: Int64) { self.totalBytes = totalBytes }
+
+    func beginFile(size: Int64) {
+        currentSize = size
+        currentBytes = 0
+        isCopying = false
+    }
+
+    func updateCopiedBytes(_ bytes: Int64) {
+        if startedAt == nil { startedAt = ProcessInfo.processInfo.systemUptime }
+        isCopying = true
+        currentBytes = max(currentBytes, max(0, min(bytes, currentSize)))
+    }
+
     private var cardCompleted: [String: Int] = [:]
 
     func resolveDestination(proposedTarget: URL, duplicatePolicy: DuplicatePolicy) -> DestinationResolution {
@@ -1050,15 +1161,28 @@ private final class ImportState {
     func beginCard(_ name: String) { cardCompleted[name] = 0 }
 
     func markStarted(cardName: String, fileName: String, cardTotal: Int, totalFiles: Int) -> ProgressUpdate {
-        ProgressUpdate(
+        // Leave room for validation and committing the staged file.
+        let fraction = currentSize > 0 ? min(0.99, Double(currentBytes) / Double(currentSize)) : 0
+        return ProgressUpdate(
             currentCard: cardName, currentFile: fileName,
-            cardProgress: progressValue(index: cardCompleted[cardName, default: 0], total: cardTotal),
-            overallProgress: progressValue(index: overallCompleted, total: totalFiles),
-            overallIndex: overallCompleted
+            cardProgress: min(1, progressValue(index: cardCompleted[cardName, default: 0], total: cardTotal) + fraction / Double(max(1, cardTotal))),
+            overallProgress: min(1, progressValue(index: overallCompleted, total: totalFiles) + fraction / Double(max(1, totalFiles))),
+            overallIndex: overallCompleted,
+            transfer: TransferProgress(
+                copiedBytes: copiedBytes + currentBytes,
+                totalBytes: totalBytes - handledBytes + copiedBytes,
+                remainingBytes: max(0, totalBytes - handledBytes - currentBytes),
+                elapsed: startedAt.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0,
+                isCopying: isCopying
+            )
         )
     }
 
     func markCompleted(cardName: String, fileName: String, cardTotal: Int, totalFiles: Int) -> ProgressUpdate {
+        copiedBytes += currentBytes
+        handledBytes += currentSize
+        currentBytes = 0
+        isCopying = false
         overallCompleted += 1
         cardCompleted[cardName, default: 0] += 1
         return markStarted(cardName: cardName, fileName: fileName, cardTotal: cardTotal, totalFiles: totalFiles)

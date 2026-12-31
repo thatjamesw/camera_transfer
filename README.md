@@ -2,6 +2,10 @@
 
 Native macOS SwiftUI app for importing camera cards and other removable media into organized destination folders.
 
+## New in 2.2.1
+
+- During import, the Run panel shows average MB/s, bytes transferred out of the current total, and estimated time remaining below Overall. Both bars advance during large copies. Speed and time estimates start after one second of copying. Skipped files reduce the total. Speed measures logical bytes, so local clones and caching can inflate it.
+
 ## New in 2.2.0
 
 - Before copying or moving files, the importer checks free space on each destination volume. It includes sidecars and counts a full staged copy for overwrites. If space looks tight, it accounts for skipped duplicates and byte-verified prior imports. If capacity is unavailable or insufficient, the import stops before any files transfer. This estimate uses file sizes. Filesystem overhead and other writes can still affect free space.
@@ -103,7 +107,7 @@ Verify a built app and ZIP, optionally checking the intended release tag:
 
 ```bash
 python3 scripts/verify_app_bundle.py
-python3 scripts/verify_app_bundle.py v2.2.0
+python3 scripts/verify_app_bundle.py v2.2.1
 python3 -m unittest discover -s Tests -p 'test_*.py'
 ```
 

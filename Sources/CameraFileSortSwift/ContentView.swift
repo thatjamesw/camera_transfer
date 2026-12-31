@@ -595,6 +595,22 @@ private extension ContentView {
             progressBlock(title: "Current card", value: appState.cardProgress)
             progressBlock(title: "Overall", value: appState.overallProgress)
 
+            if appState.isImporting && !appState.currentCardName.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("Average speed")
+                        Spacer()
+                        Text(appState.transferProgress.speedText).fontWeight(.semibold)
+                    }
+                    Text(appState.transferProgress.bytesText)
+                    Text(appState.transferProgress.remainingText)
+                        .foregroundStyle(.secondary)
+                }
+                .font(.callout)
+                .monospacedDigit()
+                .help("Average logical bytes copied per second since copying began. The total adjusts as duplicates are skipped. Eject time is excluded.")
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("Current file")
                     .font(.caption)

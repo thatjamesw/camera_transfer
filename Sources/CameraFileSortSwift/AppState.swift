@@ -54,6 +54,7 @@ final class AppState: ObservableObject {
     @Published var isScanning = false
     @Published var statusMessage = "Ready"
     @Published var alert: AppAlert? = nil
+    @Published var transferProgress = TransferProgress()
     @Published var overallProgress: Double = 0
     @Published var cardProgress: Double = 0
     @Published var currentCardName: String = ""
@@ -309,6 +310,7 @@ final class AppState: ObservableObject {
         importHadErrors = false
         statusMessage = "Scanning files..."
         overallProgress = 0
+        transferProgress = TransferProgress()
         cardProgress = 0
         currentCardName = ""
         currentFileName = ""
@@ -384,6 +386,7 @@ final class AppState: ObservableObject {
                     self.currentCardName = update.currentCard
                     self.currentFileName = update.currentFile
                     self.cardProgress = update.cardProgress
+                    self.transferProgress = update.transfer
                     self.overallProgress = update.overallProgress
                     self.processedCount = update.overallIndex
                 }
