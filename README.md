@@ -97,10 +97,14 @@ Output:
 - `dist/Camera Media Importer.app`
 - `dist/Camera Media Importer.zip`
 
-Run filesystem regression checks through the shell helper:
+See the [architecture and measurements](docs/ARCHITECTURE.md) for the source layout, baseline and local CodeQL instructions.
+
+Run filesystem regression checks through the shell helper. Use the optional modes for a coverage report or three timed runs with memory statistics.
 
 ```bash
 ./scripts/check.sh
+./scripts/check.sh --coverage
+./scripts/check.sh --benchmark
 ```
 
 Verify a built app and ZIP, optionally checking the intended release tag:

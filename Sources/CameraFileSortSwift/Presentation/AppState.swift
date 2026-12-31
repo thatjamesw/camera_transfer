@@ -67,26 +67,13 @@ final class AppState: ObservableObject {
     @Published var importHadErrors = false
     @Published var lastImportReport: String? = nil
 
-    private static let settingsKey = "CameraFileSortSwift.Settings"
-    private static let defaultRootKey = "CameraFileSortSwift.DefaultRoot"
     private var manualSources: [URL] = []
     private var workspaceObserverTokens: [NSObjectProtocol] = []
     @Published var hasDefaultRoot: Bool = false
     @Published var isCurrentDefaultRoot: Bool = false
 
     init() {
-        let savedDefaultRoot = UserDefaults.standard.string(forKey: Self.defaultRootKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if let data = UserDefaults.standard.data(forKey: Self.settingsKey),
-           let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
-            settings = decoded
-            migrateSavedSettings()
-            settings.destinationRoot = effectiveDefaultRoot(savedDefaultRoot: savedDefaultRoot)
-        } else {
-            settings = .default
-            settings.destinationRoot = effectiveDefaultRoot(savedDefaultRoot: savedDefaultRoot)
-        }
+        settings = SettingsStore.load()
         refreshDefaultRootState()
         destinationValid = validateDestination(allowCreatablePath: true)
         refreshCards()
@@ -97,106 +84,6 @@ final class AppState: ObservableObject {
         for token in workspaceObserverTokens {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
-    }
-
-    func setDefaultRoot() {
-        guard !isImporting else { return }
-        let trimmed = (settings.destinationRoot.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-        guard !trimmed.isEmpty else { return }
-        settings.destinationRoot = trimmed
-        guard validateDestination(createIfMissing: true, allowCreatablePath: true) else {
-            alert = AppAlert(title: "Invalid path", message: "Please choose a valid destination folder.")
-            return
-        }
-        UserDefaults.standard.set(trimmed, forKey: Self.defaultRootKey)
-        refreshDefaultRootState()
-        saveSettings()
-    }
-
-    func useDefaultRoot() {
-        guard !isImporting else { return }
-        settings.destinationRoot = UserDefaults.standard.string(forKey: Self.defaultRootKey) ?? ""
-        destinationRootDidChange()
-    }
-
-    func clearDefaultRoot() {
-        UserDefaults.standard.removeObject(forKey: Self.defaultRootKey)
-        refreshDefaultRootState()
-    }
-
-    func saveSettings() {
-        migrateSavedSettings()
-        if let data = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(data, forKey: Self.settingsKey)
-        }
-    }
-
-    func resetDefaults() {
-        guard !isImporting else { return }
-        settings = .default
-        useDefaultRoot()
-        saveSettings()
-    }
-
-    func resetDestinationDefaults() {
-        guard !isImporting else { return }
-        let def = AppSettings.default
-        clearDefaultRoot()
-        settings.destinationRoot = ""
-        settings.target = nil
-        settings.useDateFolder = def.useDateFolder
-        settings.importDateFormat = def.importDateFormat
-        settings.destinationMode = def.destinationMode
-        settings.sameFolderName = def.sameFolderName
-        settings.photoFolderName = def.photoFolderName
-        settings.videoFolderName = def.videoFolderName
-        settings.dateSource = def.dateSource
-        refreshDefaultRootState()
-        destinationValid = validateDestination(allowCreatablePath: true)
-        saveSettings()
-    }
-
-    func resetTransferDefaults() {
-        guard !isImporting else { return }
-        let def = AppSettings.default
-        settings.mediaSelection = def.mediaSelection
-        settings.action = def.action
-        settings.duplicatePolicy = def.duplicatePolicy
-        settings.ejectAfter = def.ejectAfter
-        saveSettings()
-    }
-
-    func chooseDestination() {
-        guard !isImporting else { return }
-        let panel = NSOpenPanel()
-        panel.title = "Choose your import folder"
-        panel.message = "Device folders will be created inside this folder. Your choice is remembered."
-        panel.prompt = "Use folder"
-        if !settings.destinationRoot.isEmpty {
-            panel.directoryURL = URL(fileURLWithPath: settings.destinationRoot)
-        }
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let url = panel.url {
-            rememberImportFolder(url)
-        }
-    }
-
-    func rememberImportFolder(_ url: URL) {
-        guard !isImporting else { return }
-        let previousRoot = settings.destinationRoot
-        settings.destinationRoot = url.standardizedFileURL.path
-        guard validateDestination(allowCreatablePath: true) else {
-            settings.destinationRoot = previousRoot
-            destinationRootDidChange()
-            alert = AppAlert(title: "Folder unavailable", message: "Choose a writable import folder.")
-            return
-        }
-        UserDefaults.standard.set(settings.destinationRoot, forKey: Self.defaultRootKey)
-        refreshDefaultRootState()
-        saveSettings()
     }
 
     func chooseSource() {
@@ -211,11 +98,6 @@ final class AppState: ObservableObject {
             manualSources.append(contentsOf: panel.urls)
             rebuildSources(selectAll: true)
         }
-    }
-
-    func destinationRootDidChange() {
-        refreshDefaultRootState()
-        destinationValid = validateDestination(allowCreatablePath: true)
     }
 
     func refreshCards(redetect: Bool = false) {
@@ -317,6 +199,10 @@ final class AppState: ObservableObject {
         processedCount = 0
         totalCount = 0
 
+        scanForImport(sources, settings: settings, token: token)
+    }
+
+    private func scanForImport(_ sources: [URL], settings: AppSettings, token: Progress) {
         DispatchQueue.global(qos: .userInitiated).async {
             let importer = Importer(settings: settings, cancellation: token)
             let scans = importer.scanSources(sources)
@@ -424,158 +310,6 @@ final class AppState: ObservableObject {
         importReport = report
     }
 
-    func importDatePreview() -> String {
-        if settings.dateSource == .none {
-            return ""
-        }
-        if settings.dateSource == .fileDate {
-            return "FILE_DATE"
-        }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.dateFormat = normalizedDatePattern(settings.importDateFormat)
-        return formatter.string(from: Date())
-    }
-
-    func destinationPreview() -> String {
-        let date = importDatePreview()
-        let dateSuffix = date.isEmpty ? "" : "/\(date)"
-        let root = settings.targetRoot.path
-        switch settings.destinationMode {
-        case .separate:
-            return "\(root)/photo\(dateSuffix)  and  \(root)/video\(dateSuffix)"
-        case .same:
-            let folder = settings.sameFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "media"
-                : settings.sameFolderName
-            return "\(root)/\(folder)\(dateSuffix)"
-        case .custom:
-            let photoFolder = settings.photoFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "photo"
-                : settings.photoFolderName
-            let videoFolder = settings.videoFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "video"
-                : settings.videoFolderName
-            return "\(root)/\(photoFolder)\(dateSuffix)  and  \(root)/\(videoFolder)\(dateSuffix)"
-        }
-    }
-
-    func openDestination() {
-        guard !isImporting else { return }
-        let trimmed = (settings.destinationRoot.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-        guard !trimmed.isEmpty else { return }
-        guard validateDestination(createIfMissing: true, allowCreatablePath: true) else { return }
-        let url = settings.targetRoot
-        do {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-            NSWorkspace.shared.open(url)
-        } catch {
-            alert = AppAlert(title: "Cannot open destination", message: error.localizedDescription)
-        }
-    }
-
-    private func normalizedDatePattern(_ pattern: String) -> String {
-        return pattern.replacingOccurrences(of: "m", with: "M")
-    }
-
-    private func migrateSavedSettings() {
-        let defaults = AppSettings.default
-        settings.photoExtensions = mergedExtensions(settings.photoExtensions, defaults.photoExtensions)
-        settings.videoExtensions = mergedExtensions(settings.videoExtensions, defaults.videoExtensions)
-        settings.includePaths = mergedPaths(settings.includePaths, defaults.includePaths)
-    }
-
-    private func mergedExtensions(_ saved: [String], _ defaults: [String]) -> [String] {
-        mergeCaseInsensitive(saved, defaults).map { extensionName in
-            extensionName.hasPrefix(".") ? extensionName : ".\(extensionName)"
-        }
-    }
-
-    private func mergedPaths(_ saved: [String], _ defaults: [String]) -> [String] {
-        mergeCaseInsensitive(saved, defaults)
-    }
-
-    private func mergeCaseInsensitive(_ saved: [String], _ defaults: [String]) -> [String] {
-        var seen = Set<String>()
-        var merged: [String] = []
-        for value in saved + defaults {
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            guard seen.insert(trimmed.lowercased()).inserted else { continue }
-            merged.append(trimmed)
-        }
-        return merged
-    }
-
-    @discardableResult
-    func validateDestination(createIfMissing: Bool = false, allowCreatablePath: Bool = false) -> Bool {
-        let trimmed = (settings.destinationRoot.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-        guard !trimmed.isEmpty else {
-            destinationValid = false
-            return false
-        }
-        let url = URL(fileURLWithPath: trimmed)
-        let components = url.pathComponents
-        if components.count > 2, components[1] == "Volumes",
-           !FileManager.default.fileExists(atPath: "/Volumes/" + components[2]) {
-            destinationValid = false
-            return false
-        }
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
-            destinationValid = isDir.boolValue && FileManager.default.isWritableFile(atPath: url.path)
-            return destinationValid
-        }
-        if !createIfMissing, allowCreatablePath, destinationParentExists(for: url) {
-            destinationValid = true
-            return true
-        }
-        if createIfMissing {
-            do {
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                destinationValid = true
-                return true
-            } catch {
-                destinationValid = false
-                return false
-            }
-        }
-        destinationValid = false
-        return false
-    }
-
-    private func effectiveDefaultRoot(savedDefaultRoot: String? = nil) -> String {
-        if let savedDefaultRoot, !savedDefaultRoot.isEmpty {
-            return savedDefaultRoot
-        }
-        return ""
-    }
-
-    private func destinationParentExists(for url: URL) -> Bool {
-        var current = url.deletingLastPathComponent()
-        while current.path != url.path {
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: current.path, isDirectory: &isDirectory) {
-                return isDirectory.boolValue && FileManager.default.isWritableFile(atPath: current.path)
-            }
-            let parent = current.deletingLastPathComponent()
-            if parent.path == current.path {
-                break
-            }
-            current = parent
-        }
-        return false
-    }
-
-    private func refreshDefaultRootState() {
-        let savedDefaultRoot = UserDefaults.standard.string(forKey: Self.defaultRootKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmed = (settings.destinationRoot.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-        hasDefaultRoot = savedDefaultRoot?.isEmpty == false
-        isCurrentDefaultRoot = hasDefaultRoot && savedDefaultRoot == trimmed
-    }
-
     private func startMonitoringVolumes() {
         let center = NSWorkspace.shared.notificationCenter
         let notifications: [Notification.Name] = [
@@ -658,17 +392,4 @@ final class AppState: ObservableObject {
         }
     }
 
-}
-
-struct AppAlert: Identifiable {
-    struct ButtonAction {
-        let title: String
-        let policy: DuplicatePolicy
-    }
-
-    let id = UUID()
-    let title: String
-    let message: String
-    var buttons: [ButtonAction] = []
-    var onSelect: ((DuplicatePolicy) -> Void)? = nil
 }
