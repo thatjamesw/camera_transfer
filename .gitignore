@@ -446,3 +446,6 @@ Temporary Items
 # Other
 .build/
 dist/
+
+# Local Git worktrees
+/.worktrees/

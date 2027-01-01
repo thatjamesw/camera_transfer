@@ -37,6 +37,12 @@ struct CameraIdentity: Equatable {
             }
         }
 
+        models += photoModels(on: volume, settings: settings)
+        return CameraIdentity(volumeID: uuid, models: models)
+    }
+
+    private static func photoModels(on volume: URL, settings: AppSettings) -> [String] {
+        var models: [String] = []
         let photoExtensions = Set(settings.photoExtensions.map { $0.lowercased() })
         // Limit card I/O on mount. ImageIO reads properties without decoding pixels.
         let dcim = volume.appendingPathComponent("DCIM")
@@ -61,7 +67,7 @@ struct CameraIdentity: Equatable {
                 if attempts == 4 { break }
             }
         }
-        return CameraIdentity(volumeID: uuid, models: models)
+        return models
     }
 
     private static func key(_ name: String) -> String {

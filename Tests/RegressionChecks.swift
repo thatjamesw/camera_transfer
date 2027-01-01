@@ -85,7 +85,7 @@ struct RegressionChecks {
             precondition(Importer(settings: config, capacity: space(8)).runImport(scans: scans).preflightError != nil)
         }
         let token = Progress(totalUnitCount: 1)
-        let interrupted = Importer(settings: config, cancellation: token, stageCopy: { file, staging in
+        let interrupted = Importer(settings: config, cancellation: token, stageCopy: { file, staging, _ in
             try fm.copyItem(at: file, to: staging)
             token.cancel()
         }, capacity: space(12)).runImport(scans: scans)
@@ -106,6 +106,94 @@ struct RegressionChecks {
         let retry = Importer(settings: config, capacity: space(4))
         let done = retry.runImport(scans: retry.scanSources([source]))
         precondition(!done.cancelled && done.copied == 1 && done.skipped == 1)
+    }
+
+    static func checkDestinationPlanning(root: URL, settings: AppSettings) throws {
+        var config = settings
+        config.destinationRoot = root.appendingPathComponent("photos  and  films").path
+        config.importDateFormat = "yyyy-MM-dd"
+        config.photoFolderName = "stills"
+        config.videoFolderName = "movies"
+        config.sameFolderName = "assets"
+        let day = Date(timeIntervalSince1970: 1_700_000_000)
+        let fileDay = day.addingTimeInterval(-86400 * 7)
+        for layout in DestinationMode.allCases {
+            config.destinationMode = layout
+            for source in DateSource.allCases {
+                config.dateSource = source
+                let plan = DestinationPlanner(settings: config, importDate: day)
+                let paths = plan.previewPaths
+                precondition(paths.count == (layout == .same ? 1 : 2))
+                for type in [MediaType.photo, .video] {
+                    let path = type == .photo ? paths.first! : paths.last!
+                    let actual = plan.destinationDir(type: type, fileDate: fileDay)
+                    if source == .fileDate {
+                        precondition(path.hasSuffix("/FILE_DATE"))
+                        precondition(actual != plan.destinationDir(type: type))
+                        precondition(actual.deletingLastPathComponent().path == (path as NSString).deletingLastPathComponent)
+                    } else {
+                        precondition(path == actual.path)
+                    }
+                }
+            }
+        }
+        let fm = FileManager.default
+        let card = root.appendingPathComponent("dated-card")
+        try fm.createDirectory(at: card, withIntermediateDirectories: true)
+        let photo = card.appendingPathComponent("A.JPG")
+        try Data([1]).write(to: photo)
+        try Data([2]).write(to: card.appendingPathComponent("A.XMP"))
+        config.dateSource = .fileDate
+        config.destinationMode = .custom
+        let importer = Importer(settings: config, importDate: day)
+        let scans = importer.scanSources([card])
+        let result = importer.runImport(scans: scans)
+        // A manually chosen local directory must never become an eject target.
+        var local = TransferResult()
+        let manager = VolumeManager(settings: config, cancellation: Progress(totalUnitCount: 1))
+        let manual = SourceScan(source: URL(fileURLWithPath: "/Users/Shared/manual"),
+                                photoFiles: [], videoFiles: [], companionFiles: [])
+        manager.ejectSources([manual], result: &local)
+        precondition(local.ejectFailures.isEmpty && !local.cancelled)
+        let date = try photo.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+        let folder = DestinationPlanner(settings: config, importDate: day)
+            .destinationDir(type: .photo, fileDate: date.creationDate ?? date.contentModificationDate)
+        let files = try fm.contentsOfDirectory(atPath: folder.path)
+        precondition(result.copied == 2 && files.sorted() == ["A.JPG", "A.XMP"])
+    }
+
+    static func checkStagingFailures(root: URL, settings: AppSettings) throws {
+        let fm = FileManager.default
+        var config = settings
+        config.action = .move
+        config.duplicatePolicy = .overwrite
+        config.destinationRoot = root.appendingPathComponent("atomic-output").path
+        let card = root.appendingPathComponent("atomic-source")
+        let source = card.appendingPathComponent("A.JPG")
+        let target = config.targetRoot.appendingPathComponent("photo/A.JPG")
+        try fm.createDirectory(at: card, withIntermediateDirectories: true)
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original = Data("original".utf8)
+        let existing = Data("existing".utf8)
+        try original.write(to: source)
+        try existing.write(to: target)
+        for throwDuringCopy in [true, false] {
+            let importer = Importer(settings: config, stageCopy: { _, staging, update in
+                try Data([42]).write(to: staging)
+                update(1)
+                if throwDuringCopy { throw CocoaError(.fileWriteOutOfSpace) }
+                // A short successful write must also fail staged size validation.
+            })
+            var updates: [ProgressUpdate] = []
+            let result = importer.runImport(scans: importer.scanSources([card])) { updates.append($0) }
+            precondition(result.failed == 1 && result.copied == 0 && !result.cancelled)
+            let preservedSource = try Data(contentsOf: source)
+            let preservedTarget = try Data(contentsOf: target)
+            precondition(preservedSource == original && preservedTarget == existing)
+            let files = try fm.contentsOfDirectory(atPath: target.deletingLastPathComponent().path)
+            precondition(files == ["A.JPG"])
+            precondition(updates.last?.transfer.copiedBytes == 1 && updates.last?.transfer.remainingBytes == 0)
+        }
     }
 
     @MainActor static func main() async throws {
@@ -151,6 +239,8 @@ struct RegressionChecks {
         settings.dateSource = .none
         settings.duplicatePolicy = .skip
         try checkSpaceAndCancellation(root: root, settings: settings)
+        try checkStagingFailures(root: root, settings: settings)
+        try checkDestinationPlanning(root: root, settings: settings)
         let photo = try write("card1/A.JPG", "photo")
         _ = try write("card1/A.XMP", "sidecar")
         _ = try write("card2/B.MP4", "video")
@@ -599,6 +689,55 @@ struct RegressionChecks {
             precondition(largeResult.skipped == 1 && largeResult.failed == 0)
             print("512 MiB prior-import comparison passed (measure peak memory with /usr/bin/time -l).")
         }
+        // Byte counters describe data copied, never skipped workload. Sidecars count too.
+        var byteSettings = AppSettings.default
+        byteSettings.destinationRoot = root.appendingPathComponent("byte-output").path
+        byteSettings.ejectAfter = false
+        byteSettings.dateSource = .none
+        byteSettings.duplicatePolicy = .skip
+        let bytePhoto = try write("byte-source/PHOTO.JPG", "1234567890")
+        _ = try write("byte-source/PHOTO.XMP", "1234")
+        let byteImporter = Importer(settings: byteSettings)
+        let byteSource = [bytePhoto.deletingLastPathComponent()]
+        var byteUpdates: [ProgressUpdate] = []
+        let byteResult = byteImporter.runImport(scans: byteImporter.scanSources(byteSource)) { byteUpdates.append($0) }
+        precondition(byteResult.copied == 2 && byteResult.failed == 0)
+        precondition(byteUpdates.last?.transfer.copiedBytes == 14)
+        precondition(byteUpdates.last?.transfer.totalBytes == 14)
+        precondition(byteUpdates.last?.transfer.remainingBytes == 0)
+        precondition(byteUpdates.contains { $0.overallIndex == 0 && $0.transfer.copiedBytes > 0 }, "Copy bytes must be published before a file completes")
+        precondition(zip(byteUpdates, byteUpdates.dropFirst()).allSatisfy { $0.transfer.copiedBytes <= $1.transfer.copiedBytes })
+        byteUpdates.removeAll()
+        let byteSkipped = byteImporter.runImport(scans: byteImporter.scanSources(byteSource)) { byteUpdates.append($0) }
+        precondition(byteSkipped.skipped == 2 && byteSkipped.failed == 0)
+        precondition(byteUpdates.allSatisfy { $0.transfer.copiedBytes == 0 && $0.transfer.bytesPerSecond == nil && $0.transfer.estimatedSecondsRemaining == nil })
+        precondition(byteUpdates.last?.transfer.remainingBytes == 0)
+        let timed = TransferProgress(copiedBytes: 20_000_000, totalBytes: 100_000_000, remainingBytes: 80_000_000, elapsed: 2, isCopying: true)
+        precondition(timed.bytesPerSecond == 10_000_000 && timed.estimatedSecondsRemaining == 8)
+        precondition(timed.speedText == "10.0 MB/s" && timed.bytesText.contains("20 MB"))
+        precondition(TransferProgress(copiedBytes: 10, elapsed: 0.5, isCopying: true).bytesPerSecond == nil)
+        precondition(timed.bytesText.contains("100 MB") && timed.remainingText == "About 8 sec remaining")
+        precondition(byteUpdates.last?.transfer.totalBytes == 0)
+        // Force real data callbacks even on a single APFS volume.
+        let video = try write("large-source/LARGE.MP4", "")
+        let payload = Data(repeating: 73, count: 16 * 1024 * 1024)
+        try payload.write(to: video)
+        let streaming = Importer(settings: byteSettings, stageCopy: { source, destination, update in
+            try FileTransfer.copyWithProgress(source, to: destination, allowClone: false, onBytes: update)
+        })
+        var intermediate = false
+        let large = streaming.runImport(scans: streaming.scanSources([video.deletingLastPathComponent()])) { update in
+            if update.transfer.copiedBytes > 0 && update.transfer.copiedBytes < payload.count {
+                intermediate = true
+                precondition(update.overallIndex == 0 && update.overallProgress > 0 && update.overallProgress < 1)
+                precondition(update.cardProgress == update.overallProgress)
+            }
+        }
+        precondition(large.copied == 1 && intermediate)
+        let videoCopy = try Data(contentsOf: byteSettings.targetRoot.appendingPathComponent("video/LARGE.MP4"))
+        precondition(videoCopy == payload)
+        print("Passed: live transfer progress, sidecars, skipped bytes, speed and time estimates.")
+
         print("Passed: capacity checks, safe cancellation, path containment, symlinks, missing and interrupted sources, denied writes, stale manifests, same-name progress, move commit, device management, saved default restoration, empty default, all targets, multi-card scans, regular files, sidecars, manifests, skip, keep-both, overwrite, failed overwrite preservation, legacy decoding, shared/date layout.")
     }
 }
