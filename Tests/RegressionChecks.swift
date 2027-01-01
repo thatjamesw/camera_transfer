@@ -233,6 +233,7 @@ struct RegressionChecks {
             return url
         }
         try checkDetection(root)
+        try VolumeChecks.run(root: root)
         var settings = AppSettings.default
         settings.destinationRoot = root.appendingPathComponent("kuva/import").path
         settings.ejectAfter = false

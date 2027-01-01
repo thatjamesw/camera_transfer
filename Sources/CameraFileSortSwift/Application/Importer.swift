@@ -5,6 +5,8 @@ struct Importer {
     let importDate: Date
     private let planner: DestinationPlanner
 
+    private let files: ImportFileQueries
+    private let volumes: VolumeManager
     private let cancellation: Progress
     private let stageCopy: (URL, URL, @escaping (Int64) -> Void) throws -> Void
     private let capacity: (URL) throws -> DestinationCapacity
@@ -12,7 +14,11 @@ struct Importer {
     init(settings: AppSettings, importDate: Date = Date(),
          cancellation: Progress = Progress(totalUnitCount: 1),
          stageCopy: @escaping (URL, URL, @escaping (Int64) -> Void) throws -> Void = { try FileTransfer.copyWithProgress($0, to: $1, onBytes: $2) },
-         capacity: @escaping (URL) throws -> DestinationCapacity = DestinationCapacity.read) {
+         capacity: @escaping (URL) throws -> DestinationCapacity = DestinationCapacity.read,
+         files: ImportFileQueries = ImportFileQueries(),
+         volumeSystem: any VolumeSystem = MacVolumeSystem()) {
+        self.files = files
+        self.volumes = VolumeManager(settings: settings, cancellation: cancellation, system: volumeSystem)
         self.cancellation = cancellation
         self.capacity = capacity
         self.stageCopy = stageCopy
@@ -26,7 +32,7 @@ struct Importer {
     }
 
     private var duplicates: DuplicateDetector {
-        DuplicateDetector(settings: settings, cancellation: cancellation, planner: planner)
+        DuplicateDetector(settings: settings, cancellation: cancellation, planner: planner, files: files)
     }
 
     func mediaCounts(_ sources: [URL]) -> (photos: Int, videos: Int, errors: [String]) {
@@ -51,10 +57,9 @@ struct Importer {
             guard settings.duplicatePolicy == .prompt, !needsPrompt else { continue }
             needsPrompt = entries.contains { entry in
                 if cancellation.isCancelled { return true }
-                let path = entry.directory
-                    .appendingPathComponent(entry.file.lastPathComponent).path
-                return !seen.insert(path.lowercased()).inserted ||
-                    (try? FileManager.default.attributesOfItem(atPath: path)) != nil
+                let target = entry.directory
+                    .appendingPathComponent(entry.file.lastPathComponent)
+                return !seen.insert(target.path.lowercased()).inserted || files.entryExists(target)
             }
         }
         return (count, needsPrompt)
@@ -110,7 +115,8 @@ struct Importer {
         }
 
         // Preflight has verified that every entry has a size.
-        let importState = ImportState(totalBytes: cardEntries.joined().reduce(0) { $0 + Int64($1.size ?? 0) })
+        let importState = ImportState(totalBytes: cardEntries.joined().reduce(0) { $0 + Int64($1.size ?? 0) },
+                                      entryExists: files.entryExists)
         for (scan, cardFiles) in zip(importScans, cardEntries) {
             if cancellation.isCancelled { break }
             let cardName = scan.source.lastPathComponent
@@ -128,7 +134,7 @@ struct Importer {
 
         result.cancelled = cancellation.isCancelled
         if settings.ejectAfter && result.failed == 0 && !result.cancelled {
-            VolumeManager(settings: settings, cancellation: cancellation).ejectSources(scans, result: &result)
+            volumes.ejectSources(scans, result: &result)
         }
 
         return result
@@ -152,7 +158,7 @@ struct Importer {
         func append(_ files: [URL], type: MediaType, directory: URL) {
             func add(_ file: URL, reference: URL, destination: URL) {
                 guard seen.insert(scanner.mediaIdentity(for: file)).inserted else { return }
-                let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                let size = self.files.size(file)
                 entries.append(TransferEntry(file: file, size: size, dateReferenceFile: reference, directory: destination))
             }
             for file in files {
@@ -179,7 +185,7 @@ struct Importer {
         if refine {
             let target = directory.appendingPathComponent(entry.file.lastPathComponent)
             if settings.duplicatePolicy == .skip || settings.duplicatePolicy == .prompt {
-                if FileManager.default.fileExists(atPath: target.path) { return }
+                if files.fileExists(target) { return }
                 skipTarget = target
             }
             if duplicates.alreadyImported(entry.file, target: target, previousImports: previousImports) { return }

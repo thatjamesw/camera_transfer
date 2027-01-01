@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="Camera Media Importer"
-APP_VERSION="2.3.0"
+APP_VERSION="2.3.1"
 LEGACY_APP_NAME="Camera Media Transfer Wizard"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/.build/release"

@@ -5,7 +5,7 @@ CHECK_DIR="$(mktemp -d)"
 trap 'rm -rf "$CHECK_DIR"' EXIT
 SRC="$ROOT_DIR/Sources/CameraFileSortSwift"
 files=("$SRC"/{Domain,Application,Infrastructure}/*.swift "$SRC"/Presentation/App*.swift
-       "$ROOT_DIR/Tests/RegressionChecks.swift")
+       "$ROOT_DIR"/Tests/*.swift)
 compile() {
   xcrun swiftc -g -module-cache-path "$ROOT_DIR/.build/checks-module-cache" \
     "$@" "${files[@]}" -o "$CHECK_DIR/checks"
@@ -15,7 +15,9 @@ case "${1:-}" in
     compile -Onone -profile-generate -profile-coverage-mapping
     LLVM_PROFILE_FILE="$CHECK_DIR/test.profraw" "$CHECK_DIR/checks"
     xcrun llvm-profdata merge "$CHECK_DIR/test.profraw" -o "$CHECK_DIR/test.profdata"
-    xcrun llvm-cov report "$CHECK_DIR/checks" -instr-profile="$CHECK_DIR/test.profdata" -ignore-filename-regex='Tests/'
+    coverage=("$CHECK_DIR/checks" -instr-profile="$CHECK_DIR/test.profdata" -ignore-filename-regex='/Tests/')
+    xcrun llvm-cov report "${coverage[@]}"
+    xcrun llvm-cov export "${coverage[@]}" -summary-only | python3 "$ROOT_DIR/scripts/check_coverage.py"
     ;;
   --benchmark)
     compile -O

@@ -2,6 +2,11 @@
 
 Native macOS SwiftUI app for importing camera cards and other removable media into organized destination folders.
 
+## New in 2.3.1
+
+- Before ejecting a whole disk, the importer now checks that the mounted volumes still report the expected disk identifier. If the identifier changes or can no longer be confirmed, the importer reports the issue and leaves the device mounted.
+- New automated tests simulate dual-slot cameras, unrelated drives, destination volumes, disconnections, cancellation and eject errors without ejecting physical devices.
+
 ## New in 2.3.0
 
 - The destination preview and importer now share folder naming rules. Each photo or video and its sidecars use the same planned directory throughout space checks, duplicate handling and transfer.
@@ -116,11 +121,13 @@ Verify a built app and ZIP, optionally checking the intended release tag:
 
 ```bash
 python3 scripts/verify_app_bundle.py
-python3 scripts/verify_app_bundle.py v2.3.0
+python3 scripts/verify_app_bundle.py v2.3.1
 python3 -m unittest discover -s Tests -p 'test_*.py'
 ```
 
-GitHub Actions runs regression/performance checks, the shell bundle build, and package verification on pushes to `main`, pull requests, version tags, or manual dispatch. It uses macOS 15 with Xcode 16.4. Tagged builds must match the bundled version. The workflow checks signatures and verifies that the ZIP contains the same version and executable as the built app; it does not publish releases or perform notarization.
+GitHub Actions runs SwiftLint, regression and performance checks, line coverage, package verification and Swift CodeQL analysis on pushes to `main`, pull requests, version tags and manual runs. The macOS 15 jobs use Xcode 16.4. The job summary includes synthetic timing results and coverage. See [the architecture notes](docs/ARCHITECTURE.md) for thresholds and scope.
+
+Tagged builds must match the bundled version. After verifying the signatures, metadata and executable, the packaging job retains the ZIP as a workflow artifact for 14 days. The workflow does not publish releases or perform notarization.
 
 The bundle build reuses the approved `assets/AppIcon.icns`. If it is missing, the icon build prepares it from `assets/app_icon.png` with an 824px tile centered on a 1024px canvas. Icon preparation failures stop packaging.
 

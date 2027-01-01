@@ -1,15 +1,28 @@
-import AppKit
-import Darwin
 import Foundation
 
 struct VolumeManager {
     let settings: AppSettings
     let cancellation: Progress
+    let system: any VolumeSystem
+
+    init(settings: AppSettings, cancellation: Progress, system: any VolumeSystem = MacVolumeSystem()) {
+        self.settings = settings
+        self.cancellation = cancellation
+        self.system = system
+    }
 
     func ejectSources(_ scans: [SourceScan], result: inout TransferResult) {
-        for target in ejectTargets(for: scans) {
+        guard !cancellation.isCancelled else { result.cancelled = true; return }
+        let targets = ejectTargets(for: scans)
+        for target in targets {
             if cancellation.isCancelled { result.cancelled = true; break }
-            if let failure = eject(target: target) {
+            do {
+                try eject(target)
+            } catch is CancellationError {
+                result.cancelled = true
+                return
+            } catch {
+                let failure = error.localizedDescription
                 result.ejectFailures.append("\(target.displayName): \(failure)")
             }
         }
@@ -26,13 +39,13 @@ struct VolumeManager {
     }
 
     private func ensureVolumeIsEjectable(_ volume: URL) throws {
-        let values = try volume.resourceValues(forKeys: [.volumeIsRemovableKey, .volumeIsEjectableKey, .volumeIsInternalKey])
-        if values.volumeIsInternal == true {
+        let values = try system.properties(for: volume)
+        if values.isInternal {
             throw NSError(domain: "CameraFileSortSwift.Eject", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "This volume is internal and cannot be ejected."
             ])
         }
-        let canEject = values.volumeIsRemovable == true || values.volumeIsEjectable == true
+        let canEject = values.isRemovable || values.isEjectable
         if !canEject {
             throw NSError(domain: "CameraFileSortSwift.Eject", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "This volume cannot be safely ejected."
@@ -44,7 +57,7 @@ struct VolumeManager {
         let selectedVolumes = scans.compactMap { mountedVolumeRoot(for: $0.source) }
         guard !selectedVolumes.isEmpty else { return [] }
 
-        let mountedVolumes = CameraScanner.mountedRemovableVolumes()
+        let mountedVolumes = system.mountedVolumes()
         var groupedVolumes: [String: [URL]] = [:]
         var metadataByPath: [String: DiskMetadata] = [:]
         for volume in mountedVolumes {
@@ -86,48 +99,38 @@ struct VolumeManager {
             return true
         }
         for rel in settings.includePaths {
-            if FileManager.default.fileExists(atPath: volume.appendingPathComponent(rel).path) {
+            if system.exists(volume.appendingPathComponent(rel)) {
                 return true
             }
         }
         return false
     }
 
-    private func eject(target: EjectTarget) -> String? {
+    private func eject(_ target: EjectTarget) throws {
+        let volumes = target.volumes
+        guard volumes.contains(where: system.exists) else { return }
+        let output = system.resolvedPath(settings.targetRoot)
+        for volume in volumes {
+            guard system.exists(volume) else { throw importError("Volume disconnected. Device left mounted.") }
+            try ensureVolumeIsEjectable(volume)
+            if output == volume.path || output.hasPrefix(volume.path + "/") {
+                throw importError("The destination is on this device; left mounted.")
+            }
+            // A card can be unplugged while gathering metadata. Never act on a stale disk number.
+            if case .wholeDisk(let expected, _) = target,
+               diskMetadata(for: volume)?.wholeDiskIdentifier != expected {
+                throw importError("Device changed. Volume left mounted.")
+            }
+        }
+        guard !cancellation.isCancelled else { throw CancellationError() }
         switch target {
-        case .wholeDisk(let identifier, let volumes):
-            guard volumes.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
-                return nil
-            }
-            do {
-                for volume in volumes {
-                    try ensureVolumeIsEjectable(volume)
-                    let output = settings.targetRoot.resolvingSymlinksInPath().path
-                    if output == volume.path || output.hasPrefix(volume.path + "/") {
-                        throw importError("The destination is on this device; left mounted.")
-                    }
-                }
-                try ejectWholeDisk(identifier)
-                return nil
-            } catch {
-                return error.localizedDescription
-            }
-        case .volume(let volume):
-            guard FileManager.default.fileExists(atPath: volume.path) else { return nil }
-            do {
-                try ensureVolumeIsEjectable(volume)
-                let output = settings.targetRoot.resolvingSymlinksInPath().path
-                guard !output.hasPrefix(volume.path + "/") else { throw importError("The destination is on this device; left mounted.") }
-                try NSWorkspace.shared.unmountAndEjectDevice(at: volume)
-                return nil
-            } catch {
-                return error.localizedDescription
-            }
+        case .wholeDisk(let identifier, _): try system.ejectWholeDisk(identifier)
+        case .volume(let volume): try system.ejectVolume(volume)
         }
     }
 
     private func diskMetadata(for volume: URL) -> DiskMetadata? {
-        guard let info = diskInfo(for: volume) else {
+        guard let info = system.diskInfo(for: volume) else {
             return nil
         }
         guard let wholeDiskIdentifier = wholeDiskIdentifier(from: info) else {
@@ -165,76 +168,23 @@ struct VolumeManager {
             return nil
         })
     }
-
-    private func diskInfo(for volume: URL) -> [String: Any]? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-        process.arguments = ["info", "-plist", volume.path]
-
-        let outputPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = FileHandle.nullDevice
-        let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30, execute: timeout)
-        defer { timeout.cancel() }
-        let outputData: Data
-        do {
-            try process.run()
-            outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-        } catch {
-            return nil
-        }
-
-        guard process.terminationStatus == 0 else {
-            return nil
-        }
-
-        guard let plist = try? PropertyListSerialization.propertyList(from: outputData, options: [], format: nil),
-              let info = plist as? [String: Any] else {
-            return nil
-        }
-        return info
-    }
-
-    private func ejectWholeDisk(_ identifier: String) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-        process.arguments = ["eject", identifier]
-
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
-        process.standardOutput = FileHandle.nullDevice
-        let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30, execute: timeout)
-        defer { timeout.cancel() }
-
-        try process.run()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else {
-            let message = String(data: errorData, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw NSError(domain: "CameraFileSortSwift.Eject", code: Int(process.terminationStatus), userInfo: [
-                NSLocalizedDescriptionKey: message?.isEmpty == false ? message! : "diskutil failed to eject the device."
-            ])
-        }
-    }
 }
 
 private enum EjectTarget {
     case wholeDisk(identifier: String, volumes: [URL])
     case volume(URL)
 
-    var displayName: String {
+    var volumes: [URL] {
         switch self {
         case .wholeDisk(_, let volumes):
-            let names = volumes.map(\.lastPathComponent).sorted()
-            return names.joined(separator: ", ")
+            return volumes
         case .volume(let volume):
-            return volume.lastPathComponent
+            return [volume]
         }
+    }
+
+    var displayName: String {
+        volumes.map(\.lastPathComponent).sorted().joined(separator: ", ")
     }
 }
 
