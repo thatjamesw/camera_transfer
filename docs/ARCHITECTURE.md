@@ -16,7 +16,7 @@ The app takes a settings snapshot at the start of an import. The scanner reads s
 
 FileTransfer coordinates access, stages a copy beside the target and checks the staged size and source attributes before committing. Cancellation before commit leaves the original in place. A move removes the source only after commit. Ejection runs after a successful, uncancelled import if enabled.
 
-Keep filesystem access out of destination naming. Keep UI concerns out of transfer operations. The importer uses concrete services and injects the copy and capacity operations for failure testing. There is no separate dependency injection framework.
+Keep filesystem access out of destination naming. Keep UI concerns out of transfer operations. The importer injects read-only planning queries, copy and capacity operations, and a volume system for failure testing. There is no separate dependency injection framework.
 
 ## Reproducing the checks
 
@@ -41,7 +41,17 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \
 
 The scan uses the bundled Swift extractor directly because automatic build tracing missed the native compiler on this Apple Silicon Mac. It runs the default Swift code-scanning suite, compares archived Swift files with the working tree, and writes a fresh database and SARIF report under `.build/codeql`. It does not upload results. The extractor path is specific to the macOS bundle. Keep the database private because it contains a source archive.
 
-## Measurements
+## Quality checks in 2.3.1
+
+The application layer receives `ImportFileQueries` to check directory entries, follow file paths and read sizes. Keeping entry and path checks distinct preserves the handling of dangling symbolic links. The existing capacity and staged-copy closures remain injectable.
+
+`VolumeManager` makes grouping and ejection decisions. `VolumeSystem` exposes the OS operations used by those decisions. Its macOS implementation owns diskutil and NSWorkspace calls. The fake implementation in `Tests/VolumeChecks.swift` only records requests. The manager rechecks disk identifiers before whole-disk ejection. This reduces the risk from changing mounts, though a disk number is not a permanent hardware identity.
+
+The coverage command reads LLVM's JSON summary and enforces 75% overall line coverage and 90% for the volume manager. CI reports synthetic scan and copy timings without imposing a fixed wall-clock cutoff on shared runners. It also runs the SwiftLint configuration and a separate Swift CodeQL job. A successful scan means analysis completed. Review findings in GitHub code scanning.
+
+The local 2.3.1 run measured 78.01% overall and 97.45% for the manager. The 2.3.0 manager included live device commands, so its 6.48% coverage used a different denominator. The new `VolumeSystem.swift` remains in the overall total with zero live adapter coverage. Real card identification, timing, disconnects and ejection still need hardware verification.
+
+## 2.3.0 measurements
 
 | Metric | 2.2.1 | Refactor |
 | --- | ---: | ---: |

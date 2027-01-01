@@ -4,10 +4,11 @@ struct DuplicateDetector {
     let settings: AppSettings
     let cancellation: Progress
     let planner: DestinationPlanner
+    let files: ImportFileQueries
 
     func alreadyImported(_ file: URL, target: URL, previousImports: [String: [URL]]) -> Bool {
         guard let candidates = previousImports[file.lastPathComponent.lowercased()],
-              !FileManager.default.fileExists(atPath: target.path) else { return false }
+              !files.fileExists(target) else { return false }
         return candidates.contains {
             !cancellation.isCancelled && $0.deletingLastPathComponent() != target.deletingLastPathComponent()
                 && identicalContents(file, $0)
@@ -98,7 +99,7 @@ struct DuplicateDetector {
                 }
                 let collisions = candidates.filter {
                     reserved.contains($0.path.lowercased()) ||
-                    (try? FileManager.default.attributesOfItem(atPath: $0.path)) != nil
+                    files.entryExists($0)
                 }.count
                 if suffix == 0 { duplicateCount += collisions }
                 if collisions == 0 {

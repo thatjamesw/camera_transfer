@@ -20,13 +20,58 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: SwiftLint complexity and size limits
+        run: |
+          tools="$(mktemp -d)"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/realm/SwiftLint/releases/download/0.65.1/portable_swiftlint.zip -o "$tools/lint.zip"
+          echo "c1e429b0599cf1b516f369a2d9ec04eaf0e436f3c12b637df8851fa52ff694d0  $tools/lint.zip" | shasum -a 256 -c -
+          unzip -q "$tools/lint.zip" -d "$tools"
+          "$tools/swiftlint" lint --strict --config .swiftlint.yml Sources
       - name: Regression and performance checks
-        run: ./scripts/check.sh --performance
+        shell: bash
+        run: |
+          ./scripts/check.sh --performance | tee "$RUNNER_TEMP/benchmark.log"
+          echo '### Synthetic APFS timings' >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(Scan including|Synthetic APFS benchmark|Count-only scan)' "$RUNNER_TEMP/benchmark.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Line coverage and ejection checks
+        run: ./scripts/check.sh --coverage
       - name: Build app and ZIP
         run: ./scripts/build_app_bundle.sh
-      - name: Test package validation
+      - name: Test package and coverage verification
         run: python3 -m unittest discover -s Tests -p 'test_*.py'
       - name: Verify package and release version
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: python3 scripts/verify_app_bundle.py "$RELEASE_TAG"
+      - name: Save verified tag build
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Camera-Media-Importer-${{ github.ref_name }}
+          path: dist/Camera Media Importer.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  codeql:
+    name: CodeQL Swift
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: swift
+          build-mode: manual
+      - name: Compile Swift sources for analysis
+        run: swift build -c release --scratch-path "$RUNNER_TEMP/codeql-build"
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:swift

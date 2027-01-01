@@ -12,7 +12,12 @@ final class ImportState {
     private var isCopying = false
     private var startedAt: TimeInterval?
 
-    init(totalBytes: Int64) { self.totalBytes = totalBytes }
+    private let entryExists: (URL) -> Bool
+
+    init(totalBytes: Int64, entryExists: @escaping (URL) -> Bool) {
+        self.totalBytes = totalBytes
+        self.entryExists = entryExists
+    }
 
     func beginFile(size: Int64) {
         currentSize = size
@@ -29,8 +34,7 @@ final class ImportState {
     private var cardCompleted: [String: Int] = [:]
 
     func resolveDestination(proposedTarget: URL, duplicatePolicy: DuplicatePolicy) -> DestinationResolution {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: proposedTarget.path)
-        guard attributes != nil else { return .transfer(proposedTarget) }
+        guard entryExists(proposedTarget) else { return .transfer(proposedTarget) }
         result.duplicates += 1
         switch duplicatePolicy {
         case .skip, .prompt:
@@ -101,7 +105,7 @@ final class ImportState {
             let candidate = target.deletingLastPathComponent()
                 .appendingPathComponent("\(base)_\(counter)")
                 .appendingPathExtension(ext)
-            if (try? FileManager.default.attributesOfItem(atPath: candidate.path)) == nil {
+            if !entryExists(candidate) {
                 return candidate
             }
             counter += 1
